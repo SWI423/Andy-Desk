@@ -6,7 +6,7 @@ Function Calling 的工具契约（OpenAI 兼容格式）+ 注册表
 
 import json
 
-from core import tasks, scheduler, memory
+from core import tasks, scheduler, memory, review
 
 # ---------------- 工具说明书 ----------------
 
@@ -126,17 +126,30 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "memory_save",
-            "description": "记住用户的稳定事实（习惯、偏好、长期安排、身体状况）。只记长期有效的信息，不记一次性闲聊。",
+            "description": "记住用户的稳定事实。按五类记忆块归档：身份/人的偏好/项目/阶段事件/协作规则。只记长期有效信息，不记一次性闲聊。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "predicate": {"type": "string",
-                                  "description": "事实类型，如 name / preference / habit / health / schedule_anchor"},
+                                  "description": "事实类型，如 name / preference / project / exam_anchor / procedure"},
                     "object": {"type": "string", "description": "事实内容，一句话"},
                     "domain": {"type": "string", "enum": ["study", "work", "life", "general"]},
+                    "block": {"type": "string",
+                              "enum": ["persona", "human", "projects", "episodic", "procedural"],
+                              "description": "记忆块；留空按 predicate 自动归类"},
+                    "replace": {"type": "boolean",
+                                "description": "用户明确改变旧决定时设为 true，旧值进历史不静默覆盖"},
                 },
                 "required": ["predicate", "object"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "weekly_review",
+            "description": "生成本周复盘：任务完成率、逾期/拖延点、提醒错过、记忆变化。用户问「这周怎么样/做个周报/周复盘」时调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
 ]
@@ -219,13 +232,22 @@ def _tool_overview_today():
             "overdue_list": [{"id": t["id"], "title": t["title"]} for t in ov["overdue_list"]]}
 
 
-def _tool_memory_save(predicate, object=None, domain="general", obj=None):
+def _tool_memory_save(predicate, object=None, domain="general", obj=None,
+                      block=None, replace=False):
     """
     注意：schema 里的字段叫 object，函数必须同名接收；
     旧版写成 obj，模型按 schema 传 object 时直接 TypeError，长期记忆会静默写不进去
     """
     value = object if object is not None else obj
-    return memory.upsert_fact(predicate, value, domain=domain)
+    return memory.upsert_fact(predicate, value, domain=domain, block=block,
+                              source="model", replace=bool(replace))
+
+
+def _tool_weekly_review():
+    r = review.weekly_review()
+    return {"ok": True, "start": r["start"], "end": r["end"],
+            "completion_rate": r["completion_rate"], "overdue": len(r["overdue"]),
+            "memory_changes": r["memory_changes"], "markdown": r["markdown"]}
 
 
 TOOL_REGISTRY = {
@@ -237,6 +259,7 @@ TOOL_REGISTRY = {
     "reminder_list": _tool_reminder_list,
     "overview_today": _tool_overview_today,
     "memory_save": _tool_memory_save,
+    "weekly_review": _tool_weekly_review,
 }
 
 

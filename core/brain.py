@@ -592,6 +592,10 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
     reply = (reply or "").strip() or "嗯，我在。"
     reply = calibrate_reply_time(reply)
     memory.log_event("assistant", reply)
+    try:
+        memory.consolidate_if_due()
+    except Exception as e:
+        logger.warning("[brain] 记忆合并失败: %s", e)
     result = {
         "reply": reply,
         "tools_called": called,

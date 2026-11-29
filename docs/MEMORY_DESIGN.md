@@ -360,6 +360,7 @@ CREATE INDEX IF NOT EXISTS idx_reminder_next ON reminders(next_fire_at, enabled)
 | 2026-11-25 | 追加 §11 落地记录：MVP 实际实现与原方案的偏差及原因（ADR-003~007） |
 | 2026-11-25 | 新增 ADR-008：检索升级为 embedding + 关键词混合（中心化余弦 + RRF），ADR-003 标记为被取代 |
 | 2026-11-25 | 新增 ADR-009：检索二轮优化（角色过滤、小语料免中心化、语义为主排序、主题加权、近义去重、事实方向抽取）；混合 R@1 100% |
+| 2026-11-29 | 新增 ADR-010：Phase 1 五类记忆块、`memory_revisions` 改值历史、每日 consolidation、知识空间与 `[文档#片段]`、三类评测与周复盘 |
 
 ---
 
@@ -378,7 +379,7 @@ CREATE INDEX IF NOT EXISTS idx_reminder_next ON reminders(next_fire_at, enabled)
 | 向量索引维护 | `core/memory.py::backfill_vectors` | 后台按旧→新补索引，幂等、失败即停 |
 | 任务层 | `core/tasks.py` | 三线、子任务、进度、task_events 轨迹、今日概览 |
 | 提醒层 | `core/scheduler.py` | once/daily/weekly + 启动补发 + missed_count |
-| 工具层 | `core/tools.py` | 8 个工具的 schema + 注册表 + 兜底错误收敛 |
+| 工具层 | `core/tools.py` | 9 个工具的 schema + 注册表 + 兜底错误收敛 |
 | 对话核心 | `core/brain.py` | 稳定前缀 → 动态上下文 → 历史 → 当前输入；工具循环 ≤4 轮 |
 | 桌面层 | `desktop/main_window.py` | 三线看板 + 提醒页 + 流式对话 + 提醒浮层 |
 | 用户档案 | `core/profile.py` | 首位用户建档（幂等）；名字落 `user_profile` + 一条 `name` 事实 |
@@ -431,6 +432,16 @@ CREATE INDEX IF NOT EXISTS idx_reminder_next ON reminders(next_fire_at, enabled)
 - 事实抽取：规则改四元组 `(predicate, domain, keywords, direction)`；`allergy` 用 `before` 取关键词前的主体，`_OBJ_PREFIX` 剥离“我/对/吃了/记一下/是不是”等前缀；问句（是不是/是否/吗/？）不写事实。
 - 上下文：事实用中文标签渲染（称呼/过敏源/偏好/习惯…），并单独保证 `name` 进上下文，避免 12 条偏好把称呼挤掉。
 - 实测（`scripts/memory_eval.py`，24 条语料 + 8 条噪声 + 10 问句）：关键词 R@1 60%、向量 90%、混合 **R@1 100% / R@3 100% / MRR 1.00 / 噪声 0.10**；约 1ms/句。另一套 `scripts/eval_memory.py`（39 条语料 + 15 问句）hit@1 也 100%，用于防小样本过拟合；仍不代表真实聊天通用，扩到 50+ 真实记录后需复测。
+
+**ADR-010：Phase 1 个人大脑——五类记忆块、可追溯改值、知识空间。**
+
+- 记忆块：`semantic_facts` 新增 `block`，取 `persona/human/projects/episodic/procedural`；`source` 区分规则/模型/用户/导入；`status` 取 `active/disabled/superseded`；`valid_from/valid_to` 记录有效区间。旧库在 `db.init_db()` 里自动加列并回填，不改旧内容。
+- 改值：新增 `memory_revisions(fact_id, old_object, new_object, old_confidence, new_confidence, reason, changed_at)`。相似文本合并不删除旧值，先写 revision；`replace=true` 时旧记录标 `superseded`、`valid_to` 落时间、`superseded_by` 指向新记录。这样回答“什么时候改的”有据可查，而不是只看到当前值。
+- 合并：`consolidate()` 只合并同 subject/predicate/block 的**完全重复**条目，保留最新一条；`consolidate_if_due()` 每天最多一次，正常对话收尾触发。不同偏好值（跑步/游泳）不强行合并，避免把并存的偏好误判成冲突。
+- 知识空间：新增 `knowledge_docs/knowledge_chunks`；`core/rag.py` 按软考/求职/Baymax/课程分空间，支持 PDF(pypdf)/DOCX(python-docx)/MD/TXT，同一空间同 sha 跳过，同路径改内容则替换片段。检索先用本地关键词打分，不调 embedding；命中片段以 `[文档#片段]` 注入上下文。
+- 评测：`scripts/memory_blocks_eval.py` 用独立临时库固定跑“稳定块/时间变化、冲突事实、跨文档引用”三类用例；通过/失败写 `docs/MEMORY_BLOCK_EVAL.md`，失败样例保留在报告里。
+- 周复盘：`core/review.py` 汇总本周新建/完成、完成率、逾期、提醒错过、记忆 revision，`scripts/weekly_review.py` 写一页 Markdown；对话侧注册 `weekly_review` 工具。
+- 已知代价：记忆块按 predicate 规则映射，未知类型默认 `human`；知识检索没有向量召回，跨句同义改写会漏；PDF 扫描件无 OCR；citation 只到片段，不含页码。
 
 ### 11.3 已落地的约束
 

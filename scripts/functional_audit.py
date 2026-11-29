@@ -42,9 +42,10 @@ def main():
     section("数据层")
     names = {r["name"] for r in db.query(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    check("8 张业务表齐全", {"chat_events", "event_vectors", "semantic_facts",
-                            "session_summary", "tasks", "task_events",
-                            "reminders", "user_profile"} <= names,
+    check("11 张核心业务表齐全",
+          {"chat_events", "event_vectors", "semantic_facts", "memory_revisions",
+           "session_summary", "tasks", "task_events", "reminders", "user_profile",
+           "knowledge_docs", "knowledge_chunks"} <= names,
           f"实际 {len(names)} 张")
 
     eid = memory.log_event("user", "级联测试")

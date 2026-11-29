@@ -7,7 +7,9 @@
 
 ## 一、当前结论
 
-**MVP 功能已经齐全，本轮把“能不能真的用”补上了：功能审计 50/50、单测 95 项全过、真实模型任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟通过、11 项自检（配好 `.env` 与 ASR 模型时全 OK）。**
+**MVP 功能已经齐全，本轮把“能不能真的用”补上了：功能审计 50/50、单测 106 项全过、真实模型任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟通过、11 项自检（配好 `.env` 与 ASR 模型时全 OK）。**
+
+Phase 0 的运行时骨架和 Phase 1 的个人大脑也已完成：五类记忆块、改值历史、记忆面板、四个知识空间、三类检索评测、一页周复盘都已落地并验证。
 
 记忆检索是这轮的重点：换说法问旧事，第一条就命中的比例从 **70% 提到 100%**；top3 里无关内容的平均条数从 **0.7 降到 0.1**。
 
@@ -111,6 +113,23 @@ python scripts\chat_flow.py          # 11 轮连续对话
 
 验证：`pytest tests -q` 95 passed（新增 `test_agent_runtime.py` 4 项）；`main.py --selftest` 11 项 OK；`smoke_gui.py` PASS（并断言没有残留“正在思考”）；真实提醒链路事件顺序为 `turn_start → tool_start → tool_result → done → turn_end`，轨迹 5 条；`main.py --cli` 输入“现在几点”能直接打印本地时间并给出 `turn_id`；窗口级停止实测：生成 1.8 秒后点“停止”，`done.cancelled=true`、没有空白气泡、停止按钮自动隐藏。
 
+### 5.3 Phase 1 个人大脑（2026-11-29）
+
+这轮把“记什么、怎么改、怎么查、怎么复盘”补成闭环，而不是只往库里塞几行事实：
+
+- **五类记忆块**：`semantic_facts` 新增 `block/source/status/valid_from/valid_to/superseded_by`。身份（persona）、稳定偏好/健康/习惯（human）、项目（projects）、考试/截止等阶段节点（episodic）、协作规则（procedural）分开；旧库在 `init_db()` 时自动 `ALTER TABLE` 并按 predicate 回填，不改原有内容。
+- **改值不静默覆盖**：`memory_revisions` 记录新旧值、置信度、时间与原因（merge/replace/user_edit）。`replace=true` 时旧记录标 `superseded`、写 `valid_to`，新值单独一行；`memory_save` 工具也支持 `block/replace`。
+- **每日 consolidation**：`consolidate()` 合并同块同 predicate 的完全重复条目、补齐 `valid_from/valid_to`；`consolidate_if_due()` 每天最多跑一次，正常对话结束时触发。
+- **记忆面板**：左侧新增“记忆”页，可按五类与状态筛选，显示内容/类别/来源·置信/更新时间/状态；支持编辑、停用/启用、查看历史、永久删除。旧值在“历史”里能看到“什么时候从什么改成了什么”。
+- **知识空间**：`core/rag.py` 从占位实现为文档库，按“软考/求职/Baymax/课程”分空间；支持 PDF（pypdf）、DOCX（python-docx）、MD、TXT 导入与同路径增量更新，同空间相同内容自动跳过。切块后存 `knowledge_docs/knowledge_chunks`，回答上下文自动注入 `[文档#片段]` 来源。
+- **知识面板**：左侧新增“知识”页，可切换空间、批量导入、查看片段、删除文档。
+- **检索评测**：`scripts/memory_blocks_eval.py` 用独立临时库跑“稳定块/时间变化”“冲突事实”“跨文档引用”三类用例，结果写入 `docs/MEMORY_BLOCK_EVAL.md`；失败会单独列样例。
+- **周复盘**：`core/review.py` 汇总本周新建/完成、完成率、逾期、提醒错过、记忆变化；`scripts/weekly_review.py` 写 `docs/weekly_review_<日期>.md`；对话里问“这周怎么样”会走 `weekly_review` 工具。
+
+验证：`pytest tests -q` **106 passed**（新增记忆块 5 项、知识空间 5 项、周复盘 1 项）；`functional_audit.py` **50/50**；`memory_blocks_eval.py` **3/3 PASS**；`smoke_gui.py` PASS；`main.py --selftest` 11 项 OK。真实库迁移后 1 条 `name` 事实正确落到 `persona`，未丢失。知识导入实测 MD/DOCX/PDF 均可抽到片段；PDF 只支持有文字层的文件，扫描件没有 OCR。
+
+**边界**：知识检索目前是本地关键词打分，不调 embedding（离线可用、零延迟成本，但跨句同义改写召回弱）；记忆块按 predicate 规则归类，未知 predicate 默认 `human`，需要时可在面板手动改。
+
 ### 7. MCP 客户端框架
 
 以前接一个外部能力就要改 `core/tools.py` 再重启；现在加服务只改配置：
@@ -155,8 +174,8 @@ python scripts\chat_flow.py          # 11 轮连续对话
 
 | 指标 | 上轮 | 本轮 | 说明 |
 |---|---|---|---|
-| 离线功能审计 | 40/50 | **50/50** | 8 张表、任务、提醒、工具、上下文、调度 |
-| 单元测试 | 23 | **95 passed** | 新增 23 项回归 + MCP 7 项 + 语音与语种解绑 15 项 + 基本问答 16 项 + ASR 7 项 + 运行时事件 4 项 |
+| 离线功能审计 | 40/50 | **50/50** | 12 张表（含知识/版本）、任务、提醒、工具、上下文、调度 |
+| 单元测试 | 23 | **106 passed** | 新增 23 项回归 + MCP 7 项 + 语音与语种解绑 15 项 + 基本问答 16 项 + ASR 7 项 + 运行时事件 4 项 + Phase 1 记忆/知识/复盘 11 项 |
 | 记忆混合 R@1 | 70% | **100%** | 第一条就命中的比例 |
 | 记忆 R@3 | 100% | **100%** | 前三条内命中 |
 | 记忆 MRR | 0.85 | **1.00** | 命中位置越靠前越接近 1 |
@@ -170,6 +189,8 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | 语音与语种 | — | **15/15 PASS** | 清洗/截断/音色路由/语种与音色独立/旧值迁移/跨语种提示/整段一次合成/队列/降级；6 音色真实合成；5 档真实模型语种实跑 |
 | 语音输入 | — | **7/7 单测 PASS，真实模型 PASS** | 文本归一化、缺模型、假流录音、partial、状态；真实 Vosk 中文模型识别合成音成功；真人麦克风未复测 |
 | 解绑独立性 | — | **PASS** | 切语种不改音色、切音色不改语种；`follow` 按语种选音色；跨语言组合提示但不拦截 |
+| 记忆块/知识评测 | — | **3/3 PASS** | 稳定块、冲突改值、跨文档引用；失败样例会写入 `docs/MEMORY_BLOCK_EVAL.md` |
+| 知识导入 | — | **MD/DOCX/PDF 均 PASS** | PDF 需有文字层；扫描件无 OCR，会明确报“没有抽取到文字” |
 
 截图：`logs/gui_flow.png`（完整界面与提醒浮层）、`logs/selftest_window.png`（空库自检窗口）。
 
@@ -186,8 +207,10 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | 密钥 | 智谱 key 只在 `.env`；`config.py` 从环境变量读，仓库里没有明文 |
 | 正式库 | `data/baymax.db`（`data/` 已 gitignore） |
 | 测试库 | `data/audit_*`、`data/memeval_*`、`data/taskeval_*`、`data/chatflow_*`、`data/smoke_*`，可整目录删除，不影响正式数据 |
-| 本轮改动 | `config.py`、`main.py`、`core/{tools,brain,voice}.py`、`desktop/{main_window,theme}.py`；新增 `core/{asr,mcp_client,agent_runtime,trajectory}.py`、`scripts/mcp_demo_server.py`、`docs/DEVELOPMENT_PLAN.md`、`tests/{test_mcp,test_voice,test_asr,test_agent_runtime}.py`、`mcp_servers.example.json`；`requirements.txt` 加 vosk/sounddevice/edge-tts/pyttsx3/pygame；本轮改动在公开仓库 `SWI423/Andy-Desk` 的 `main` |
-| 回归入口 | 先跑 `pytest tests -q`（应 95 passed），再跑 `functional_audit.py`（应 50/50） |
+| 本轮改动 | Phase 0：`core/{agent_runtime,trajectory}.py`、`core/brain.py`、`desktop/main_window.py`；Phase 1：`core/{db,memory,rag,tools,review}.py`、`desktop/main_window.py`、`prompts.py`、`requirements.txt`；新增 `scripts/{memory_blocks_eval,weekly_review}.py`、`tests/{test_memory_blocks,test_knowledge,test_review}.py`；本轮改动在公开仓库 `SWI423/Andy-Desk` 的 `main` |
+| 回归入口 | 先跑 `pytest tests -q`（应 106 passed），再跑 `functional_audit.py`（应 50/50）、`memory_blocks_eval.py`（应 3/3） |
+| 知识依赖 | `pypdf` 抽 PDF、`python-docx` 抽 DOCX；扫描版 PDF 无 OCR，需先做文字识别 |
+| 知识数据 | `knowledge_docs/knowledge_chunks` 在正式库 `data/baymax.db`；导入文件路径记录在本机，迁移电脑后原文件不存在不影响已抽出的片段 |
 | MCP 配置 | `mcp_servers.json` 不入库（已在 `.gitignore`）；从 `mcp_servers.example.json` 复制后改 `command/args/cwd` |
 | 语音依赖 | `edge-tts` 需联网；离线走 Windows SAPI；`logs/tts/` 是合成缓存，可删 |
 | ASR 模型 | `models/vosk-model-small-cn-0.22`（约 42MB，`models/` 已 gitignore）；缺失时语音按钮提示，不影响键盘输入 |
@@ -233,16 +256,16 @@ python scripts\chat_flow.py          # 11 轮连续对话
 |---|---|---|---|---|---|
 | M1 | 项目骨架初始化 | Must | 🟢 已完成 | 2026-11-04 | 目录 + 空壳 + pytest |
 | M2 | 配置与日志模块 | Must | 🟢 已完成 | 2026-11-04 | `config.py` / `console.py`；路径改为 BASE_DIR 绝对化 |
-| M3 | 数据库 Schema | Must | 🟢 已完成 | 2026-11-25 | `core/db.py`：8 张表（含 `event_vectors`）+ WAL + 单写锁 |
+| M3 | 数据库 Schema | Must | 🟢 已完成 | 2026-11-25 | `core/db.py`：12 张表（含 `event_vectors`、`memory_revisions`、`knowledge_docs/chunks`）+ WAL + 单写锁 |
 | M4 | 对话核心 | Must | 🟢 已完成 | 2026-11-25 | `core/brain.py`：流式 + 工具循环 ≤4 轮 + 时间硬拦截 + 假报喜拦截 |
 | M5a | 记忆写入 chat_events | Must | 🟢 已完成 | 2026-11-25 | `memory.log_event`，用户/AI 双落 |
 | M5b | 事实蒸馏 semantic_facts | Must | 🟢 已完成 | 2026-11-25 | 规则抽取 + 方向判断 + 问句排除 + 去重 |
 | M5c | 上下文组装 + token 预算 | Must | 🟢 已完成 | 2026-11-25 | `memory.build_context`：facts > overview > recall；中文标签 + 称呼保底 |
 | M6 | 任务层 tasks | Must | 🟢 已完成 | 2026-11-25 | 三线、子任务、进度、事件轨迹、概览、重复识别、截止警告 |
-| M7 | 工具层 + 工具循环 | Must | 🟢 已完成 | 2026-11-25 | 8 个工具 schema + 注册表 + 重复调用跳过 |
+| M7 | 工具层 + 工具循环 | Must | 🟢 已完成 | 2026-11-25 | 9 个工具 schema + 注册表 + 重复调用跳过 |
 | M8 | 调度层（提醒+补发） | Must | 🟢 已完成 | 2026-11-25 | 30s 心跳 + 启动补发 + 错过计数修复 |
 | M9 | 桌面窗口（三线看板） | Must | 🟢 已完成 | 2026-11-25 | `desktop/main_window.py` + `theme.py` |
-| M10 | 全链路验证 | Must | 🟢 已完成 | 2026-11-28 | 95 项单测 + 50 项审计 + 记忆/任务/多轮评测 + GUI/自检 + ASR 真实模型 + 窗口停止实测 |
+| M10 | 全链路验证 | Must | 🟢 已完成 | 2026-11-29 | 106 项单测 + 50 项审计 + 记忆/任务/多轮评测 + GUI/自检 + ASR 真实模型 + 窗口停止实测 |
 | M11 | 指令拆解 | Must | 🟢 已完成 | 2026-11-25 | `task_breakdown`，≤6 步，子步骤不继承截止 |
 | M12 | 今日概览 | Must | 🟢 已完成 | 2026-11-25 | `tasks.today_overview` + 状态条 + `overview_today` 工具 |
 
@@ -258,6 +281,9 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | I6 | 任务状态语义补全 | 只报进度、未给状态时，待办自动转进行中（`core/tasks.py`） |
 | I7 | MCP 客户端框架 | stdio JSON-RPC、工具发现、`mcp__server__tool` 命名、读写权限门、失败隔离（`core/mcp_client.py`） |
 | I8 | TTS 语音播报 | 文本清洗、edge-tts 合成、SAPI 兜底、异步队列播放、窗口开关（`core/voice.py`） |
+| I9 | 五类记忆块 | 身份/人/项目/阶段/协作规则 + 改值版本历史 + 桌面纠错面板（`core/memory.py`、`MemoryPage`） |
+| I10 | 知识空间 | 四空间 PDF/DOCX/MD/TXT 导入、分块去重、`[文档#片段]` 注入（`core/rag.py`、`KnowledgePage`） |
+| I11 | 周复盘 | 本周新建/完成/逾期/提醒/记忆变化汇总，Markdown 落盘 + 工具调用（`core/review.py`） |
 
 ---
 
@@ -279,17 +305,19 @@ python scripts\chat_flow.py          # 11 轮连续对话
 
 ---
 
-## 八、验证记录（2026-11-25 ~ 2026-11-28）
+## 八、验证记录（2026-11-25 ~ 2026-11-29）
 
 | 检查项 | 命令 | 结果 |
 |---|---|---|
-| 单元测试 | `pytest tests -q` | **95 passed**（MCP 7 + 语音与语种解绑 15 + 基本问答 16 + ASR 7 + 运行时事件 4） |
+| 单元测试 | `pytest tests -q` | **106 passed**（MCP 7 + 语音与语种解绑 15 + 基本问答 16 + ASR 7 + 运行时事件 4 + Phase 1 记忆/知识/复盘 11） |
 | 离线功能审计 | `scripts/functional_audit.py` | **50/50 PASS** |
 | 记忆评测 | `scripts/memory_eval.py` | 混合 **R@1 100% / R@3 100% / MRR 1.00 / 噪声 0.10** |
 | 记忆扩展复核 | `scripts/eval_memory.py --variant hybrid` | **15 问句 / 39 条语料 hit@1 100%、MRR 1.00** |
 | 任务评测 | `scripts/task_eval.py` | **19/19 PASS** |
 | 多轮流程 | `scripts/chat_flow.py` | **4/4 PASS**（11 轮） |
 | MCP 链路 | `tests/test_mcp.py` + `mcp_demo_server.py` | **7/7 PASS**；demo 3 工具可发现、echo 路由成功、write_note 确认后写入 |
+| Phase 1 记忆/知识 | `scripts/memory_blocks_eval.py` | **3/3 PASS**：稳定块/时间变化、冲突事实、跨文档引用 |
+| 周复盘 | `scripts/weekly_review.py` | 生成 `docs/weekly_review_2026-11-29.md`；当前空任务库为 0 新建/0 完成 |
 | 语音与语种 | `tests/test_voice.py` + 真实合成 | **15/15 PASS**；6 音色真实合成成功；5 档真实模型语种实跑符合；语种与音色互不覆盖 |
 | GUI 全流程 | `scripts/smoke_gui.py` | **PASS**，`logs/gui_flow.png` |
 | 窗口自检 | `main.py --selftest` | **11 项检查**；配好 `.env` 与 ASR 模型全 OK，缺 key 仅“对话核心”FAIL；截图 `logs/selftest_window.png` |

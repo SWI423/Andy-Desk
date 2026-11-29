@@ -20,6 +20,7 @@
 - [决策 8：外部能力用 stdio MCP 客户端，不把每个服务写进主代码](#决策-8外部能力用-stdio-mcp-客户端不把每个服务写进主代码)
 - [决策 9：语音用 edge-tts 在线合成，Windows SAPI 兜底，语种与音色分开设置](#决策-9语音用-edge-tts-在线合成windows-sapi-兜底语种与音色分开设置)
 - [决策 10：日期/星期/时间本地确定性回答，不交给模型](#决策-10日期星期时间本地确定性回答不交给模型)
+- [决策 11：记忆按五类块存，改值留历史，知识按空间分块](#决策-11记忆按五类块存改值留历史知识按空间分块)
 - [附录 A：参数总表](#附录-a参数总表)
 - [附录 B：代码地图](#附录-b代码地图)
 - [附录 C：怎么自己验证这些说法](#附录-c怎么自己验证这些说法)
@@ -815,6 +816,32 @@ Andy 在窗口里回答“现在是 2026年11月27日 星期日 14:02”：日�
 
 ---
 
+## 决策 11：记忆按五类块存，改值留历史，知识按空间分块
+
+### 场景
+Wen 先说“我喜欢跑步”，过几天说“我改主意了，喜欢游泳”；又导入了几份软考笔记，问“关键路径是什么”。如果系统只保存最后一次值，就说不清“我什么时候改的”；如果资料没有来源，回答就不可核对。
+
+### 怎么做
+- 事实表加 `block`：`persona`（身份）、`human`（稳定偏好/健康/习惯）、`projects`（项目）、`episodic`（考试/截止等阶段节点）、`procedural`（协作规则）。旧 predicate 自动映射，未知默认 `human`，面板可改。
+- 事实表加 `source/status/valid_from/valid_to/superseded_by`；`memory_revisions` 保存每次新旧值、时间、原因。相似文本合并也先写 revision；用户明确改主意时 `replace=true`，旧记录标 `superseded`，不删除。
+- `consolidate()` 只合并完全重复条目，不做“同 predicate 全部覆盖”；每日一次，避免每轮扫全表。不同偏好可以并存（跑步 + 游泳），不会被误判成冲突。
+- 知识空间固定四类：软考/求职/Baymax/课程。`knowledge_docs` 存文档元数据，`knowledge_chunks` 存片段；同空间同 sha 跳过，同路径改内容替换片段。回答上下文注入 `[文档#片段]`。
+- 检索用本地关键词覆盖度，不调 embedding；按 `min_score` 过滤，宁少勿滥。
+- 周复盘读任务、提醒、记忆 revision，输出一页 Markdown；对话里通过 `weekly_review` 工具调用。
+
+### 代码入口
+- `core/db.py::_migrate_semantic_facts`、`core/memory.py::upsert_fact/consolidate/update_memory`
+- `core/rag.py::import_file/search_knowledge`、`core/review.py::weekly_review`
+- 桌面 `MemoryPage/KnowledgePage`；脚本 `scripts/memory_blocks_eval.py`、`scripts/weekly_review.py`
+
+### 代价与边界
+- 记忆块是规则映射，不是模型分类；临时事件可能落进 `human`，需要面板纠正。
+- 知识检索没有向量召回，跨句同义改写会漏；PDF 只支持有文字层，扫描件没有 OCR。
+- citation 只到片段级，没有页码/字符偏移；同名文档可能同名 citation。
+- `memory_revisions` 会随改值增长，目前没有轮转；个人规模可接受，上千条后再归档。
+
+---
+
 ## 附录 A：参数总表
 
 | 参数 | 值 | 出处 | 作用 | 调大/调小的后果 |
@@ -879,7 +906,10 @@ Andy 在窗口里回答“现在是 2026年11月27日 星期日 14:02”：日�
 |---|---|---|
 | 名字、路径、上限、模型 | `config.py` | — |
 | 建表、连接、事务 | `core/db.py` | `init_db` / `execute` / `query` |
-| 历史、事实、上下文、混合检索 | `core/memory.py` | `log_event` / `extract_facts` / `upsert_fact` / `build_context` / `search_events` / `backfill_vectors` |
+| 历史、事实、上下文、混合检索 | `core/memory.py` | `log_event` / `extract_facts` / `upsert_fact` / `build_context` / `search_events` / `backfill_vectors` / `consolidate` |
+| 五类记忆块、改值历史、面板数据 | `core/memory.py` + `core/db.py` | `block_for` / `update_memory` / `set_memory_status` / `memory_revisions` |
+| 知识空间、文档导入、片段检索 | `core/rag.py` | `import_file` / `search_knowledge` / `list_docs` / `get_chunks` |
+| 周复盘 | `core/review.py` | `weekly_review` / `save_weekly_report` |
 | 向量化、余弦、向量缓存 | `core/embedding.py` | `embed_texts` / `embed_query` / `cosine` / `to_blob` |
 | 任务、子任务、进度、概览 | `core/tasks.py` | `create_task` / `update_task` / `find_by_title` / `today_overview` |
 | 提醒规则、心跳、补发 | `core/scheduler.py` | `parse_expr` / `compute_next` / `create_reminder` / `Scheduler` |
@@ -892,7 +922,7 @@ Andy 在窗口里回答“现在是 2026年11月27日 星期日 14:02”：日�
 | 事件协议、一次对话的运行时 | `core/agent_runtime.py` | `AgentRuntime.run` / `new_turn_id` |
 | JSONL 轨迹读写 | `core/trajectory.py` | `TrajectoryWriter` / `read_trajectory` / `last_turn_id` |
 | 首位用户建档 | `core/profile.py` | `ensure_first_user` / `get_user_name` |
-| 窗口、看板、提醒浮层 | `desktop/main_window.py` | `BaymaxWindow` / `TaskPage` / `ReminderPage` |
+| 窗口、看板、提醒浮层 | `desktop/main_window.py` | `BaymaxWindow` / `TaskPage` / `ReminderPage` / `MemoryPage` / `KnowledgePage` |
 | 人设、示例 | `prompts.py` | `SYSTEM_PROMPT` / `build_system_prompt` |
 
 ---
@@ -909,7 +939,7 @@ Andy 在窗口里回答“现在是 2026年11月27日 星期日 14:02”：日�
 | 提醒规则算得对不对 | `python -m core.scheduler` | 打印 once/daily/weekly 的 `compute_next` 结果 |
 | 工具是否真的执行 | `python scripts/check_multi_tool.py` | 日志出现 `[tool] task_update ... -> True`；脚本每次跑用独立测试库，不污染正式数据 |
 | 建档内容 | `python scripts/init_user.py --show` | 显示 Wen / 2026-11-25 / Andy |
-| 单元测试 | `python -m pytest tests -q` | 95 passed（含 MCP 7、语音与语种解绑 15、基本问答 16、ASR 7、运行时事件 4） |
+| 单元测试 | `python -m pytest tests -q` | 106 passed（含 MCP 7、语音与语种解绑 15、基本问答 16、ASR 7、运行时事件 4、Phase 1 11） |
 | 基本问答校准 | `python -m pytest tests/test_basic_answers.py -q` | 16 passed：星期/日期/几点本地回答，任务句不拦截，错误时间纠正，条件句不误改 |
 | MCP 协议与权限 | `python -m pytest tests/test_mcp.py -q` | 7 passed：握手、发现、只读、写入拒绝/确认、坏命令隔离 |
 | MCP 真实配置 | 复制 `mcp_servers.example.json` 为 `mcp_servers.json`，启动 `python main.py --selftest` | 日志出现“MCP：1 个 server，3 个工具” |

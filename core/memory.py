@@ -34,6 +34,47 @@ FACT_RULES = [
     ("habit_life", "life", ["每天.*睡", "作息"], "after"),
 ]
 
+# ---------------- 记忆块：五类 ----------------
+# 稳定偏好放 human，临时节点放 episodic，工具/协作规则放 procedural。
+MEMORY_BLOCKS = ("persona", "human", "projects", "episodic", "procedural")
+BLOCK_LABELS = {
+    "persona": "身份",
+    "human": "人的偏好",
+    "projects": "项目",
+    "episodic": "阶段事件",
+    "procedural": "协作规则",
+}
+SOURCE_LABELS = {
+    "rule": "规则抽取",
+    "model": "Andy 对话",
+    "user": "手动编辑",
+    "import": "导入",
+}
+_SINGLE_VALUE_PREDICATES = {"name"}
+
+
+def block_for(predicate: str, domain: str = None) -> str:
+    """把旧 predicate 映射到五类记忆块；未知类型默认按“人的偏好”处理。"""
+    p = (predicate or "").strip().lower()
+    if p == "name" or p in ("identity", "persona", "profile"):
+        return "persona"
+    if p in ("project", "project_status", "project_stack") or p.startswith("project_"):
+        return "projects"
+    if p in ("exam_anchor", "work_anchor", "schedule_anchor", "event", "decision"):
+        return "episodic"
+    if p in ("procedure", "rule", "workflow", "assistant_preference"):
+        return "procedural"
+    return "human"
+
+
+def _normalize_block(block: str = None, predicate: str = None,
+                     domain: str = None) -> str:
+    b = (block or "").strip().lower()
+    if b in MEMORY_BLOCKS:
+        return b
+    return block_for(predicate, domain)
+
+
 # 抽取前要剥掉的"口头前缀"，避免把"我对/记一下/是不是"存成事实内容
 _OBJ_PREFIX = re.compile(
     r"^(?:我|本人)?(?:记一下|记一笔|顺便说一句|另外|对了)?"
@@ -112,24 +153,76 @@ def recent_events(limit: int = HISTORY_LIMIT * 2, session_id: str = SESSION_ID) 
 
 # ---------------- L3：事实蒸馏 ----------------
 
+def _log_revision(fact_id: int, old_object: str, new_object: str,
+                  old_confidence: float = None, new_confidence: float = None,
+                  reason: str = "update") -> int:
+    """记录一次事实变化；旧值不删除，面板里能查到改了什么、何时改的。"""
+    return db.execute(
+        """INSERT INTO memory_revisions
+           (fact_id, old_object, new_object, old_confidence, new_confidence, reason, changed_at)
+           VALUES(?,?,?,?,?,?,?)""",
+        (fact_id, old_object, new_object, old_confidence, new_confidence, reason, db.now_iso()),
+    )
+
+
 def upsert_fact(predicate: str, obj: str, domain: str = "general",
-                confidence: float = 0.8, source_event_id: int = None) -> dict:
+                confidence: float = 0.8, source_event_id: int = None,
+                block: str = None, source: str = "rule",
+                replace: bool = False, subject: str = "user") -> dict:
     """
-    写入/更新一条事实
-    去重：同 predicate 下文本相似度 > 0.9 视为同一条，只更新时间
+    写入/更新一条事实。
+    - 完全相同：只刷新置信度与时间；
+    - 高度相似：合并成一条，但先写 memory_revisions，旧值可追溯；
+    - 明确改主意（replace=True）或单值事实（name）换值：旧记录标 superseded，
+      新记录重新插入，不再静默覆盖。
     """
     obj = (obj or "").strip()
     if not obj:
         return {"ok": False, "reason": "empty"}
 
+    block = _normalize_block(block, predicate, domain)
+    now = db.now_iso()
     existing = db.query(
-        "SELECT * FROM semantic_facts WHERE predicate=? AND subject='user'", (predicate,)
+        """SELECT * FROM semantic_facts
+           WHERE predicate=? AND subject=? AND status='active'
+           ORDER BY updated_at DESC, id DESC""",
+        (predicate, subject),
     )
+
     for row in existing:
         if row["object"] == obj:
-            db.execute("UPDATE semantic_facts SET updated_at=?, confidence=? WHERE id=?",
-                       (db.now_iso(), confidence, row["id"]))
-            return {"ok": True, "action": "updated", "id": row["id"], "fact": obj}
+            db.execute(
+                """UPDATE semantic_facts
+                   SET updated_at=?, confidence=?, source=?, block=?
+                   WHERE id=?""",
+                (now, confidence, source, block, row["id"]),
+            )
+            return {"ok": True, "action": "updated", "id": row["id"],
+                    "fact": obj, "block": block}
+
+    # 单值事实或用户明确要求替换：旧值进历史，新值单独一行
+    if replace and existing:
+        target_rows = existing
+        fid = db.execute(
+            """INSERT INTO semantic_facts
+               (subject, predicate, object, domain, confidence, source_event_id,
+                created_at, updated_at, block, source, status, valid_from)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'active',?)""",
+            (subject, predicate, obj, domain, confidence, source_event_id,
+             now, now, block, source, now),
+        )
+        for row in target_rows:
+            _log_revision(row["id"], row["object"], obj, row["confidence"],
+                          confidence, reason="replace")
+            db.execute(
+                """UPDATE semantic_facts
+                   SET status='superseded', valid_to=?, superseded_by=?, updated_at=?
+                   WHERE id=?""",
+                (now, fid, now, row["id"]),
+            )
+        return {"ok": True, "action": "superseded", "id": fid, "fact": obj,
+                "block": block, "previous": [r["object"] for r in target_rows],
+                "changed_at": now}
 
     for row in existing:
         old = row["object"]
@@ -137,17 +230,51 @@ def upsert_fact(predicate: str, obj: str, domain: str = "general",
         similar = SequenceMatcher(None, old, obj).ratio() > 0.9
         contained = shorter in longer and len(longer) - len(shorter) <= 6
         if similar or contained:
-            db.execute("UPDATE semantic_facts SET object=?, updated_at=?, confidence=? WHERE id=?",
-                       (obj, db.now_iso(), confidence, row["id"]))
-            return {"ok": True, "action": "merged", "id": row["id"], "fact": obj}
+            _log_revision(row["id"], old, obj, row["confidence"], confidence,
+                          reason="merge")
+            db.execute(
+                """UPDATE semantic_facts
+                   SET object=?, updated_at=?, confidence=?, source=?, block=?,
+                       valid_from=?
+                   WHERE id=?""",
+                (obj, now, confidence, source, block, now, row["id"]),
+            )
+            return {"ok": True, "action": "merged", "id": row["id"],
+                    "fact": obj, "block": block, "previous": old,
+                    "changed_at": now}
+
+    if predicate in _SINGLE_VALUE_PREDICATES and existing:
+        target_rows = existing
+        fid = db.execute(
+            """INSERT INTO semantic_facts
+               (subject, predicate, object, domain, confidence, source_event_id,
+                created_at, updated_at, block, source, status, valid_from)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'active',?)""",
+            (subject, predicate, obj, domain, confidence, source_event_id,
+             now, now, block, source, now),
+        )
+        for row in target_rows:
+            _log_revision(row["id"], row["object"], obj, row["confidence"],
+                          confidence, reason="replace")
+            db.execute(
+                """UPDATE semantic_facts
+                   SET status='superseded', valid_to=?, superseded_by=?, updated_at=?
+                   WHERE id=?""",
+                (now, fid, now, row["id"]),
+            )
+        return {"ok": True, "action": "superseded", "id": fid, "fact": obj,
+                "block": block, "previous": [r["object"] for r in target_rows],
+                "changed_at": now}
 
     fid = db.execute(
         """INSERT INTO semantic_facts
-           (subject, predicate, object, domain, confidence, source_event_id, created_at, updated_at)
-           VALUES('user',?,?,?,?,?,?,?)""",
-        (predicate, obj, domain, confidence, source_event_id, db.now_iso(), db.now_iso()),
+           (subject, predicate, object, domain, confidence, source_event_id,
+            created_at, updated_at, block, source, status, valid_from)
+           VALUES(?,?,?,?,?,?,?,?,?,?,'active',?)""",
+        (subject, predicate, obj, domain, confidence, source_event_id,
+         now, now, block, source, now),
     )
-    return {"ok": True, "action": "created", "id": fid, "fact": obj}
+    return {"ok": True, "action": "created", "id": fid, "fact": obj, "block": block}
 
 
 def extract_facts(text: str, source_event_id: int = None) -> list:
@@ -181,12 +308,184 @@ def extract_facts(text: str, source_event_id: int = None) -> list:
     return results
 
 
-def get_facts(domain: str = None, limit: int = 20) -> list:
+def get_facts(domain: str = None, limit: int = 20, block: str = None,
+              status: str = "active") -> list:
+    """读取当前有效事实；历史版本走 list_memory(status='all')。"""
+    where, params = ["status=?"], [status]
     if domain:
-        return db.query(
-            "SELECT * FROM semantic_facts WHERE domain=? ORDER BY updated_at DESC LIMIT ?",
-            (domain, limit))
-    return db.query("SELECT * FROM semantic_facts ORDER BY updated_at DESC LIMIT ?", (limit,))
+        where.append("domain=?")
+        params.append(domain)
+    if block:
+        where.append("block=?")
+        params.append(block)
+    params.append(limit)
+    return db.query(
+        f"SELECT * FROM semantic_facts WHERE {' AND '.join(where)} "
+        "ORDER BY updated_at DESC, id DESC LIMIT ?",
+        tuple(params),
+    )
+
+
+def list_memory(block: str = None, status: str = "all", limit: int = 300) -> list:
+    """记忆面板：可按五类块与状态筛选，包含停用/被替代的历史记录。"""
+    where, params = [], []
+    if block in MEMORY_BLOCKS:
+        where.append("block=?")
+        params.append(block)
+    if status in ("active", "disabled", "superseded"):
+        where.append("status=?")
+        params.append(status)
+    sql = "SELECT * FROM semantic_facts"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY updated_at DESC, id DESC LIMIT ?"
+    params.append(limit)
+    return db.query(sql, tuple(params))
+
+
+def memory_stats() -> dict:
+    rows = db.query(
+        """SELECT block, status, COUNT(*) AS n
+           FROM semantic_facts GROUP BY block, status"""
+    )
+    out = {b: {"active": 0, "disabled": 0, "superseded": 0} for b in MEMORY_BLOCKS}
+    for r in rows:
+        b = r["block"] if r["block"] in out else "human"
+        out[b][r["status"]] = r["n"]
+    return out
+
+
+def get_memory(fact_id: int) -> dict:
+    return db.query_one("SELECT * FROM semantic_facts WHERE id=?", (int(fact_id),))
+
+
+def memory_revisions(fact_id: int, limit: int = 20) -> list:
+    return db.query(
+        """SELECT * FROM memory_revisions WHERE fact_id=?
+           ORDER BY changed_at DESC, id DESC LIMIT ?""",
+        (int(fact_id), limit),
+    )
+
+
+def update_memory(fact_id: int, object: str = None, block: str = None,
+                  confidence: float = None) -> dict:
+    """用户手动纠正一条记忆；改内容会留下 revision，改类别不丢原文。"""
+    row = get_memory(fact_id)
+    if not row:
+        return {"ok": False, "error": "没找到这条记忆"}
+    new_obj = (object if object is not None else row["object"]).strip()
+    if not new_obj:
+        return {"ok": False, "error": "记忆内容不能为空"}
+    new_block = _normalize_block(block, row["predicate"], row["domain"]) if block else row["block"]
+    new_conf = float(confidence) if confidence is not None else row["confidence"]
+    now = db.now_iso()
+    if new_obj != row["object"]:
+        _log_revision(row["id"], row["object"], new_obj, row["confidence"],
+                      new_conf, reason="user_edit")
+    db.execute(
+        """UPDATE semantic_facts
+           SET object=?, block=?, confidence=?, source='user', updated_at=?,
+               valid_from=CASE WHEN object=? THEN valid_from ELSE ? END
+           WHERE id=?""",
+        (new_obj, new_block, new_conf, now, row["object"], now, row["id"]),
+    )
+    return {"ok": True, "id": row["id"], "fact": new_obj, "block": new_block}
+
+
+def set_memory_status(fact_id: int, status: str) -> dict:
+    """停用/恢复一条记忆；停用只改状态，不删除内容。"""
+    if status not in ("active", "disabled"):
+        return {"ok": False, "error": "status 只能是 active 或 disabled"}
+    row = get_memory(fact_id)
+    if not row:
+        return {"ok": False, "error": "没找到这条记忆"}
+    now = db.now_iso()
+    if status == "disabled":
+        db.execute(
+            "UPDATE semantic_facts SET status='disabled', valid_to=?, updated_at=? WHERE id=?",
+            (now, now, row["id"]),
+        )
+    else:
+        db.execute(
+            """UPDATE semantic_facts
+               SET status='active', valid_to=NULL, superseded_by=NULL, updated_at=?
+               WHERE id=?""",
+            (now, row["id"]),
+        )
+    return {"ok": True, "id": row["id"], "status": status}
+
+
+def delete_memory(fact_id: int) -> dict:
+    if not get_memory(fact_id):
+        return {"ok": False, "error": "没找到这条记忆"}
+    db.execute("DELETE FROM semantic_facts WHERE id=?", (int(fact_id),))
+    return {"ok": True, "id": int(fact_id)}
+
+
+def consolidate() -> dict:
+    """
+    合并同块同 predicate 的完全重复条目：
+    保留最新一条，旧的标 superseded 并写 valid_to，不删除。
+    同时补齐旧数据的 block/valid_from，并返回一份可读的统计。
+    """
+    now = db.now_iso()
+    rows = db.query(
+        "SELECT * FROM semantic_facts ORDER BY updated_at DESC, id DESC"
+    )
+    kept, merged, revived = {}, 0, 0
+    for row in rows:
+        block = _normalize_block(row.get("block"), row["predicate"], row.get("domain"))
+        if row["status"] == "active":
+            key = (row["subject"], row["predicate"], block, row["object"])
+            if key in kept:
+                keeper = kept[key]
+                _log_revision(row["id"], row["object"], row["object"],
+                              row["confidence"], row["confidence"], reason="dedupe")
+                db.execute(
+                    """UPDATE semantic_facts
+                       SET status='superseded', valid_to=?, superseded_by=?, updated_at=?
+                       WHERE id=?""",
+                    (now, keeper["id"], now, row["id"]),
+                )
+                merged += 1
+            else:
+                kept[key] = row
+                if not row.get("valid_from"):
+                    db.execute(
+                        "UPDATE semantic_facts SET valid_from=? WHERE id=?",
+                        (row.get("created_at") or now, row["id"]),
+                    )
+        elif row["status"] == "superseded" and not row.get("valid_to"):
+            db.execute(
+                "UPDATE semantic_facts SET valid_to=? WHERE id=?", (now, row["id"])
+            )
+
+    # 老库里可能存在 block 为空的行；补成五类之一
+    for row in rows:
+        if not row.get("block"):
+            db.execute(
+                "UPDATE semantic_facts SET block=? WHERE id=?",
+                (_normalize_block(None, row["predicate"], row.get("domain")), row["id"]),
+            )
+            revived += 1
+
+    stats = memory_stats()
+    return {"ok": True, "merged": merged, "backfilled": revived, "stats": stats,
+            "changed_at": now}
+
+
+def consolidate_if_due(interval_hours: int = 24) -> dict:
+    """每天最多合并一次；会话结束时调用，避免每轮重复扫全表。"""
+    last = get_profile("last_consolidate_at")
+    if last:
+        try:
+            if (datetime.now() - datetime.fromisoformat(last)).total_seconds() < interval_hours * 3600:
+                return {"ok": True, "skipped": True, "last": last}
+        except Exception:
+            pass
+    result = consolidate()
+    set_profile("last_consolidate_at", result["changed_at"])
+    return result
 
 
 # ---------------- 检索：embedding 语义 + 关键词，RRF 融合 ----------------
@@ -597,7 +896,8 @@ FACT_LABELS = {
 
 def _fact_line(f: dict) -> str:
     label = FACT_LABELS.get(f["predicate"], f["predicate"])
-    return f"- {label}：{f['object']}"
+    block = BLOCK_LABELS.get(f.get("block"), "其他")
+    return f"- [{block}] {label}：{f['object']}"
 
 
 def build_context(user_input: str, budget: int = CONTEXT_TOKEN_BUDGET) -> dict:
@@ -610,7 +910,8 @@ def build_context(user_input: str, budget: int = CONTEXT_TOKEN_BUDGET) -> dict:
 
     # ① 事实（称呼永远保留：被一堆偏好挤掉会导致"我是谁"答不出来）
     name_facts = db.query(
-        "SELECT * FROM semantic_facts WHERE predicate='name' ORDER BY updated_at DESC LIMIT 2")
+        "SELECT * FROM semantic_facts WHERE predicate='name' AND status='active' "
+        "ORDER BY updated_at DESC LIMIT 2")
     others = [f for f in get_facts(domain=_domain_for(intents), limit=11)
               if f["predicate"] != "name"]
     facts = list(name_facts) + others
@@ -640,9 +941,19 @@ def build_context(user_input: str, budget: int = CONTEXT_TOKEN_BUDGET) -> dict:
         sections["recall"] = "【可能相关的往事】\n" + "\n".join(
             f"- ({r['ts'][:10]}) {r['content'][:80]}" for r in recall)
 
-    # ④ 预算裁剪：facts > overview > recall
+    # ③.1 知识空间：回答里保留 [文档#片段]，方便点回原文核对
+    try:
+        from core import rag
+        chunks = rag.search_knowledge(user_input, top_k=3)
+        if chunks:
+            sections["knowledge"] = "【知识库摘录】\n" + "\n".join(
+                f"- {c['citation']} {c['text'][:260]}" for c in chunks)
+    except Exception:
+        pass
+
+    # ④ 预算裁剪：facts > overview > knowledge > recall
     parts, used = [], 0
-    for key in ("facts", "overview", "recall"):
+    for key in ("facts", "overview", "knowledge", "recall"):
         if key not in sections:
             continue
         cost = estimate_tokens(sections[key])

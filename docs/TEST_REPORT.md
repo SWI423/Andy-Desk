@@ -1,6 +1,6 @@
 # Andy 功能测试与修复报告
 
-> 测试日期：2026-11-25 · 被测版本：MVP + 本轮质量加固（提交见 `git log -1`）
+> 测试日期：2026-11-25 初版 · 2026-11-29 追加 Phase 0/Phase 1 验证 · 被测版本：MVP + 质量加固 + 个人大脑（提交见 `git log -1`）
 > 环境：Windows 11 / conda `baymax` / Python 3.10.21；对话 `glm-4-flash`；向量 `embedding-3`（2048 维）
 > 原则：每个结论都有脚本输出或数据库状态做证据；测试全部使用独立库，不污染正式 `data/baymax.db`
 
@@ -8,7 +8,9 @@
 
 ## 一、一句话结论
 
-主链路已经可用：**离线功能审计 50/50、单元测试 95 项全过、真实模型任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟 PASS、11 项自检（配好 `.env` 与 ASR 模型时全 OK）**。本轮另加 MCP 7 项、语音与语种解绑 15 项、基本问答校准 16 项、语音输入 ASR 7 项、运行时事件协议 4 项专项测试，均通过。
+主链路已经可用：**离线功能审计 50/50、单元测试 106 项全过、真实模型任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟 PASS、11 项自检（配好 `.env` 与 ASR 模型时全 OK）**。本轮另加 MCP 7 项、语音与语种解绑 15 项、基本问答校准 16 项、语音输入 ASR 7 项、运行时事件协议 4 项、Phase 1 记忆/知识/复盘 11 项专项测试，均通过。
+
+Phase 1 新增验收：五类记忆块 5 项、知识空间 5 项、周复盘 1 项；`memory_blocks_eval.py` 三类跨时间/冲突/跨文档用例 **3/3 PASS**；PDF/DOCX/MD 导入均实测通过。
 
 本轮共修掉 **23 个真实缺陷**，其中 4 个属于“用户以为办好了、系统其实没办”的严重问题；记忆检索从 **R@1 70% 提升到 100%**，top3 噪声从 **0.70 降到 0.10**。修复过程中自己引入过 2 个回归（提醒查询被误判、建任务被强制调用导致截止时间丢失），都已在交付前修掉并纳入回归用例。另完成 **stdio MCP 客户端框架**、**TTS 语音播报**，以及**语种与音色分离设置**，验证见第三节 F。
 
@@ -18,14 +20,19 @@
 
 | 测试 | 脚本 | 覆盖内容 | 结果 |
 |---|---|---|---|
-| 离线功能审计 | `scripts/functional_audit.py` | 8 张表与级联删除、任务增删改查/排序/拆解、事实蒸馏、上下文预算、工具契约、调度补发、时间拦截、JSON 解析、tool_call id 对齐，共 50 项 | **50/50 PASS** |
-| 单元测试 | `pytest tests -q` | 原有 23 项 + 本轮 23 项回归 + MCP 7 项 + 语音与语种解绑 15 项 + 基本问答 16 项 + ASR 7 项 + 运行时事件 4 项 | **95 passed** |
+| 离线功能审计 | `scripts/functional_audit.py` | 12 张表与级联删除、任务增删改查/排序/拆解、事实蒸馏、上下文预算、工具契约、调度补发、时间拦截、JSON 解析、tool_call id 对齐，共 50 项 | **50/50 PASS** |
+| 单元测试 | `pytest tests -q` | 原有 23 项 + 本轮 23 项回归 + MCP 7 项 + 语音与语种解绑 15 项 + 基本问答 16 项 + ASR 7 项 + 运行时事件 4 项 + Phase 1 记忆/知识/复盘 11 项 | **106 passed** |
 | 记忆评测 | `scripts/memory_eval.py` | 24 条带时间戳语料 + 8 条噪声 + 10 个换说法问句；对比关键词/向量/混合三路，统计 R@1、R@3、MRR、噪声、耗时 | **混合 R@1 100%、R@3 100%、MRR 1.00、噪声 0.10** |
 | 记忆扩展复核 | `scripts/eval_memory.py --variant hybrid` | 另一套 39 条语料 + 15 个概括式/指代式问句，防止只在 10 问句上“刷分” | **hit@1 100%、hit@3 100%、MRR 1.00** |
 | 任务评测 | `scripts/task_eval.py` | 18 个真实模型场景、19 个断言：建任务/相对日期/查询/完成/开始/进度/拆解/提醒/每日提醒/重复/别名/偏好/身份/过去时间/一句话两件事 | **19/19 PASS** |
 | 多轮对话流程 | `scripts/chat_flow.py` | 11 轮连续对话：建任务→拆解→开始→完成→记过敏→设提醒→闲聊多轮→跨轮问过敏→跨轮问答辩进展 | **4/4 PASS**，第 11 轮能查出准确状态 |
 | GUI 冒烟 | `scripts/smoke_gui.py` | 建任务→发消息→模型调工具→提醒浮层→截图；聊天快照改用 `ChatView.plain_text()` | **PASS**，新版左右分列气泡截图 `logs/gui_flow.png` |
 | 运行时事件 | `tests/test_agent_runtime.py` | 事件顺序、turn_id、轨迹写入、取消标记、brain 工具事件 | **4/4 PASS** |
+| Phase 1 记忆块 | `tests/test_memory_blocks.py` | 五类块归类、replace 历史、consolidation 去重、面板编辑/停用/启用/删除、memory_save 的 block/replace | **5/5 PASS** |
+| Phase 1 知识空间 | `tests/test_knowledge.py` | MD 导入/去重、DOCX 更新、PDF 抽字、空间过滤、删除、上下文注入 `[文档#片段]` | **5/5 PASS** |
+| Phase 1 周复盘 | `tests/test_review.py` | 本周任务统计、逾期、记忆变化与 Markdown 输出 | **1/1 PASS** |
+| Phase 1 可复现评测 | `scripts/memory_blocks_eval.py` | 稳定块/时间变化、冲突事实、跨文档引用；独立临时库 | **3/3 PASS**，结果写入 `docs/MEMORY_BLOCK_EVAL.md` |
+| Phase 1 界面 | `logs/check_memory_tab.py` 截图 | 记忆页五类筛选、来源·置信、时间、状态与操作按钮；知识页导入/列表 | 目视通过，截图 `logs/memory_panel.png` |
 | 窗口自检 | `main.py --selftest` | 对话核心/记忆/任务/调度/工具/数据库/向量层/MCP/语音/语音输入 10 个模块 + 模型配置，共 11 项 | **配好 `.env` 与 ASR 模型时全 OK**；开发副本缺 key 时仅“对话核心”FAIL，截图 `logs/selftest_window.png` |
 | MCP 链路 | `tests/test_mcp.py` + `scripts/mcp_demo_server.py` | 启动 demo server、握手、工具发现、只读调用、写入拒绝/确认、坏命令隔离、无配置 | **7/7 PASS** |
 | 语音与语种 | `tests/test_voice.py` + 真实合成 | 清洗、截断、音色路由、语种与音色独立、旧值迁移、跨语种提示、整段一次合成、队列、edge 失败降级 SAPI、健康检查；6 个选定音色真实合成 | **15/15 PASS**；6 个音色全部合成成功（`logs/voice_check/`） |
@@ -144,7 +151,8 @@
 | 指标 | 修复前 | 修复后 |
 |---|---|---|
 | 离线功能审计 | 40/50 | **50/50** |
-| 单元测试 | 23 项 | **95 项全过**（含 MCP 7、语音与语种解绑 15、基本问答 16、ASR 7、运行时事件 4） |
+| 单元测试 | 23 项 | **106 项全过**（含 MCP 7、语音与语种解绑 15、基本问答 16、ASR 7、运行时事件 4、Phase 1 11） |
+| Phase 1 个人大脑 | 未实现 | **记忆块/知识空间/复盘 11 项单测通过；跨时间/冲突/跨文档评测 3/3 PASS** |
 | MCP / 语音与语种 / 基本问答 | 未实现 | **MCP 7/7、语音与语种 15/15、基本问答 16/16 通过**；6 个音色真实合成成功；语种与音色互不覆盖 |
 | 记忆混合 R@1 | 70% | **100%** |
 | 记忆 MRR | 0.85 | **1.00** |
@@ -168,6 +176,9 @@
 9. **MCP 只支持 stdio**：没有远程 HTTP/SSE、OAuth、断线重连；真实第三方 server 兼容性未验证，只在 demo 上跑通。
 10. **MCP 工具描述来自外部 server**：默认不完全可信，恶意 server 可能诱导模型调用危险工具；目前靠“写入双开关 + 逐次确认”兜底，没有做工具级白名单。
 11. **语音输入是离线小模型，不是云端大模型**：`vosk-model-small-cn-0.22` 已下载并用中文合成音验证通过，但还没用真人麦克风做端到端复测；嘈杂环境、口音、长句的识别率会下降，标点也不一定准确。TTS 改为整段合成后，长回复要等文字全部生成完才出声；`TTS_MAX_CHARS` 仍会截断超长内容；没有做词级同步。语种和音色已解绑，但跨语言朗读的实际音质没有逐个实测——按地区设计的音色念另一种语言可能不自然甚至合成失败，`en-US-BrianMultilingualNeural` 相对更稳；界面只提示，不替用户保证效果。语种切换能强制主流语言，但模型不保证 100% 不混入其他地区拼写。
+12. **知识检索是关键词打分，不是向量检索**：同义改写（“索引” vs “B+ 树”）召回不到；文档多了以后检索会线性变慢。当前没有 rerank、没有 OCR，扫描版 PDF 抽不到文字会明确报错。
+13. **知识来源只到片段级**：`[文档#片段]` 能回到第几段，但没有页码/字符偏移；同名文档会出现同名 citation，需要靠片段内容区分。
+14. **记忆块归类是规则映射**：未知 predicate 默认 `human`；用户手动改块后不会被自动改回，但自动抽取仍可能把临时事件归到稳定块。面板可纠正，暂未做模型分类。
 
 ---
 
@@ -181,11 +192,13 @@ D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\memory_eval.py
 D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\task_eval.py
 D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\chat_flow.py
 D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\smoke_gui.py
+D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\memory_blocks_eval.py
+D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\weekly_review.py
 D:\prgramf\Anaconda3\envs\baymax\python.exe main.py --selftest
 D:\prgramf\Anaconda3\envs\baymax\python.exe -m pytest tests\test_basic_answers.py tests\test_mcp.py tests\test_voice.py -q
 ```
 
-预期：95 passed / 50 通过 / R@1 100% / 19 通过 / 4 通过 / PASS / 11 项检查（配好 `.env` 与 ASR 模型时全 OK）；MCP 7 + 语音与语种解绑 15 + 基本问答 16 + ASR 7 + 运行时事件 4 通过。
+预期：106 passed / 50 通过 / R@1 100% / 19 通过 / 4 通过 / PASS / Phase 1 评测 3/3 / 周报生成 / 11 项检查（配好 `.env` 与 ASR 模型时全 OK）；MCP 7 + 语音与语种解绑 15 + 基本问答 16 + ASR 7 + 运行时事件 4 + Phase 1 11 通过。
 
 ---
 

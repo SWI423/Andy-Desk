@@ -4,13 +4,21 @@
 
 Andy Desk 是一个运行在 Windows 桌面的个人事务管理助手：左边是三线看板，右边是左右分列的流式对话（Andy 在左、用户在右），顶部显示日期和在线状态。用户用自然语言说“把软考冲刺记到学习里，12 月 5 号截止”“每天 19:30 提醒我复盘”，后台大模型会自主判断该调用哪个工具、传什么参数，再把结果回填成回复。
 
-它不靠“聊完就忘”的通用对话，而是把任务、提醒、长期事实都落到本地 SQLite；下一次对话还能通过 embedding 语义检索找回相关内容。数据留在本机，单用户运行，不需要服务器。
+它不靠“聊完就忘”的通用对话，而是把任务、提醒、长期事实都落到本地 SQLite；事实按身份/人的偏好/项目/阶段事件/协作规则五类归档，改值会留历史；下一次对话还能通过 embedding 语义检索找回相关内容。数据留在本机，单用户运行，不需要服务器。
 
-除了内置的 8 个工具，它还可以通过 MCP（Model Context Protocol）接外部能力：配置文件里加一个 server，模型就能看到对方提供的工具，不用改对话核心。回复也可以开语音播报，edge-tts 为主、Windows SAPI 离线兜底。
+除了内置的 9 个工具，它还可以通过 MCP（Model Context Protocol）接外部能力：配置文件里加一个 server，模型就能看到对方提供的工具，不用改对话核心。你也可以把 PDF/DOCX/MD 导入“软考/求职/Baymax/课程”四个知识空间，回答时会带 `[文档#片段]` 来源。回复可以开语音播报，edge-tts 为主、Windows SAPI 离线兜底。
 
 ![三线看板](docs/images/selftest_window.png)
 
 ![对话与提醒](docs/images/gui_flow.png)
+
+记忆面板：五类块、来源/置信度、有效/停用/被替代状态，可编辑或查看历史。
+
+![记忆面板](docs/images/memory_panel.png)
+
+知识空间：按软考/求职/Baymax/课程分空间，导入 PDF/DOCX/MD/TXT 后可查看片段。
+
+![知识空间](docs/images/knowledge_panel.png)
 
 ---
 
@@ -23,7 +31,11 @@ Andy Desk 是一个运行在 Windows 桌面的个人事务管理助手：左边�
 | 改进度 | “算法题那项做到一半了” | `task_list` 找 id → `task_update` |
 | 定时提醒 | “每天 19:30 提醒弟弟写作业” | `reminder_create` → 30 秒心跳调度 |
 | 问今天 | “今天还有什么要紧的” | `overview_today` + 三线看板 |
-| 记长期事实 | “以后十点后别提醒我学习” | `memory_save` → `semantic_facts` |
+| 记长期事实 | “以后十点后别提醒我学习” | `memory_save` → `semantic_facts`，五类记忆块 |
+| 纠错记忆 | 左侧“记忆”页选中一条 → 编辑/停用/删除 | `memory.py` + 记忆面板；改值保留历史 |
+| 导入资料 | 左侧“知识”页选空间 → 导入 PDF/DOCX/MD/TXT | `rag.import_file` → 文档/片段表 |
+| 查资料带来源 | “软考关键路径怎么算” | 自动注入 `[文档#片段]` 摘录 |
+| 周复盘 | “这周怎么样” | `weekly_review` 工具 / `scripts/weekly_review.py` |
 | 换说法找往事 | “我那个证的事怎么样了” | embedding-3 语义检索 + 关键词 RRF |
 | 接外部工具 | “用 demo 回显一下这句话” | MCP stdio 客户端 + 权限门 |
 | 语音输入 | 点输入框旁“语音输入”，说完再点“停止录音” | Vosk 离线识别 + sounddevice 麦克风采集 |
@@ -38,8 +50,9 @@ Andy Desk 是一个运行在 Windows 桌面的个人事务管理助手：左边�
 
 - Python 3.10、PyQt6
 - 智谱 GLM-4-flash，经 OpenAI SDK 调用（`function calling` + 流式输出）
-- SQLite：任务、提醒、对话事件、语义事实、向量索引
+- SQLite：任务、提醒、对话事件、语义事实/版本、知识文档/片段、向量索引
 - Embedding-3（2048 维）：语义检索与向量编解码
+- pypdf / python-docx：知识空间 PDF/DOCX 文本抽取
 - MCP（stdio + JSON-RPC 2.0）：外部工具发现与调用
 - Vosk + sounddevice：离线语音输入（中文小模型，16kHz 单声道）
 - edge-tts、pyttsx3、pygame：在线 TTS、离线兜底、音频播放
@@ -178,12 +191,15 @@ python scripts/eval_memory.py --variant hybrid   # 扩展复核（39 条语料 /
 python scripts/task_eval.py             # 18 个任务场景评测（真调模型）
 python scripts/chat_flow.py             # 11 轮连续对话流程（真调模型）
 python scripts/backfill_embeddings.py --status   # 查看向量索引状态
+python scripts/memory_blocks_eval.py    # Phase 1 记忆块/冲突/跨文档 3 类评测
+python scripts/weekly_review.py         # 生成本周复盘 Markdown
 python scripts/mcp_demo_server.py       # demo MCP server（一般由客户端自动拉起，不用手跑）
 
-python -m pytest tests -q               # 95 项单测
+python -m pytest tests -q               # 106 项单测
 python -m pytest tests/test_basic_answers.py -q   # 基本问答校准 16 项
 python -m pytest tests/test_voice.py -q           # 语音与语种解绑 15 项
 python -m pytest tests/test_asr.py -q             # 语音输入纯逻辑 7 项
+python -m pytest tests/test_memory_blocks.py tests/test_knowledge.py tests/test_review.py -q  # Phase 1 11 项
 ```
 
 测试脚本默认使用独立数据库（`data/audit_*`、`data/memeval_*` 等），不会污染正式库 `data/baymax.db`。
@@ -192,7 +208,7 @@ python -m pytest tests/test_asr.py -q             # 语音输入纯逻辑 7 项
 
 ## 界面
 
-- **左侧三线看板**：学习 / 工作 / 生活 / 提醒 四个页签；列为任务、截止、进度、状态。双击行可编辑；高优先级红色，逾期橙色。
+- **左侧三线看板**：学习 / 工作 / 生活 / 提醒 / 记忆 / 知识 六个页签；任务页列为任务、截止、进度、状态。双击行可编辑；高优先级红色，逾期橙色。记忆页可按五类块与状态筛选、纠错、停用/启用、查看历史；知识页可切换空间、批量导入文档、查看片段。
 - **右侧对话**：流式输出；快捷按钮为今日概览 / 新建任务 / 新建提醒。
 - **顶部状态条**：今日到期、逾期、进行中、提醒数。
 - **提醒浮层**：到点在右下角弹出，同时写入对话流。
@@ -208,21 +224,22 @@ Andy-Desk/
 ├─ console.py           日志双写（终端 + logs/）
 ├─ prompts.py           人设 + 处理范式
 ├─ core/
-│  ├─ db.py             连接 / 建表 / 通用查询（含 event_vectors）
+│  ├─ db.py             连接 / 建表 / 通用查询（含版本、知识表）
 │  ├─ embedding.py      embedding-3 调用、余弦、向量编解码、查询缓存
-│  ├─ memory.py         事件流水、事实蒸馏、上下文组装、混合检索、补索引
+│  ├─ memory.py         事件流水、五类事实、改值历史、上下文组装、混合检索
 │  ├─ tasks.py          三线任务 CRUD、子任务、今日概览
 │  ├─ scheduler.py      提醒规则、心跳调度、启动补发
-│  ├─ tools.py          8 个内置工具 + MCP 工具动态合并
+│  ├─ tools.py          9 个内置工具 + MCP 工具动态合并
 │  ├─ mcp_client.py     MCP stdio 客户端、工具发现、权限门
 │  ├─ asr.py            离线语音输入（Vosk + sounddevice）
 │  ├─ voice.py          TTS 清洗、edge-tts / SAPI、整段异步播放
 │  ├─ brain.py          流式对话 + 工具循环 + 时间硬拦截
 │  ├─ agent_runtime.py  事件协议 + 轨迹记录
 │  ├─ trajectory.py     JSONL 轨迹读写
-│  └─ rag.py            （预留）
+│  ├─ rag.py            知识空间、PDF/DOCX/MD 导入、片段检索
+│  └─ review.py         周复盘统计与 Markdown
 ├─ desktop/
-│  ├─ main_window.py    三线看板 + 对话 + 提醒 + 语音输入/朗读
+│  ├─ main_window.py    三线看板 + 记忆/知识页 + 对话 + 语音
 │  └─ theme.py          浅色主题
 ├─ docs/                PRD / WBS / MEMORY_DESIGN / DECISIONS / PROGRESS / DEVELOPMENT_PLAN
 │  └─ images/           README 截图
@@ -245,9 +262,9 @@ AgentRuntime：事件流（text_delta / tool_start / tool_result / approval_requ
    ↓                              ↓
 brain：时间拦截 → 上下文组装 → 模型（流式）→ 工具循环
    ↓                              ↓
-memory（事件 / 事实 / 向量检索）   tools：内置 8 个 + MCP 动态工具
+memory（事件 / 五类事实 / 版本 / 知识检索）   tools：内置 9 个 + MCP 动态工具
    ↓                              ↓
-SQLite（tasks / reminders / chat_events / semantic_facts / event_vectors）
+SQLite（tasks / reminders / chat_events / semantic_facts / memory_revisions / knowledge_docs / knowledge_chunks）
    ↑                              ↑
 scheduler（30s 心跳 → 到点回调）   MCP server（stdio / JSON-RPC）
    ↓
@@ -351,13 +368,13 @@ MCP 让 Andy 用“插头”的方式接外部能力，而不是每加一个功�
 
 ---
 
-## 验证记录（2026-11-25 ~ 2026-11-28）
+## 验证记录（2026-11-25 ~ 2026-11-29）
 
 | 检查 | 方式 | 结果 |
 |---|---|---|
 | 克隆复跑 | 从 GitHub 重新 clone 后 `pytest tests -q` | 上一轮 **84/84 PASS**（提交 `a97b9e4`，2026-11-27）；本轮改动尚未重跑克隆 |
-| 本地全量 | D 盘 `pytest tests -q` | **95/95 PASS**（含 MCP 7 项、语音与语种解绑 15 项、基本问答 16 项、ASR 7 项、运行时事件 4 项） |
-| 单测 | `pytest tests -q` | 本地 95 项全部通过 |
+| 本地全量 | D 盘 `pytest tests -q` | **106/106 PASS**（含 MCP 7 项、语音与语种解绑 15 项、基本问答 16 项、ASR 7 项、运行时事件 4 项、Phase 1 11 项） |
+| 单测 | `pytest tests -q` | 本地 106 项全部通过 |
 | 离线功能审计 | `scripts/functional_audit.py` | **50/50 PASS** |
 | 记忆检索评测 | `scripts/memory_eval.py` | 混合 **R@1 100% / R@3 100% / MRR 1.00 / 噪声 0.10** |
 | 记忆扩展复核 | `scripts/eval_memory.py --variant hybrid` | 39 条语料 / 15 问句 **hit@1 100%、MRR 1.00** |
@@ -373,6 +390,8 @@ MCP 让 Andy 用“插头”的方式接外部能力，而不是每加一个功�
 | 基本问答校准 | `tests/test_basic_answers.py` + `ask_baymax` 实跑 | 中英星期/日期/时间 **16/16 PASS**；中英文错误星期/时间均按本机时钟纠正 |
 | GUI 全流程 | `scripts/smoke_gui.py` | 建任务 → 对话 → 工具结果 → 提醒浮层 → 截图 |
 | 窗口自检 | `python main.py --selftest` | 11 项检查；配好 `.env` 与 ASR 模型时全 OK，缺 key 仅“对话核心”FAIL |
+| Phase 1 记忆/知识 | `tests/test_memory_blocks.py`、`tests/test_knowledge.py`、`tests/test_review.py` | 五类块、replace 历史、consolidation、MD/DOCX/PDF 导入、citation 注入、周报 **11/11 PASS** |
+| Phase 1 可复现评测 | `scripts/memory_blocks_eval.py` | 稳定块/时间变化、冲突事实、跨文档引用 **3/3 PASS** |
 | 并发写 | 8 线程建任务 | 0 错误、8 条全在、无重复 |
 
 未覆盖：长时间挂机跨天、真实到点触发、100 次混合读写压测、多用户 / 多设备、真实第三方 MCP server 兼容性、真人麦克风端到端识别、嘈杂环境识别率。缺陷与修法见 `docs/TEST_REPORT.md`。
@@ -382,13 +401,15 @@ MCP 让 Andy 用“插头”的方式接外部能力，而不是每加一个功�
 ## 路线图
 
 - [x] 三线任务看板与流式对话
-- [x] 8 个内置工具与 function calling 循环
+- [x] 9 个内置工具与 function calling 循环
 - [x] 三层记忆与 embedding-3 语义检索
 - [x] 提醒心跳、启动补发与错过计数
 - [x] 回归测试、记忆评测、任务评测
 - [x] MCP 客户端框架（stdio、工具发现、权限门）
 - [x] 语音播报（edge-tts + SAPI 兜底）
 - [x] 语音输入（ASR，点击开始/停止，离线 Vosk）
+- [x] Phase 0 事件运行时、轨迹、停止生成
+- [x] Phase 1 五类记忆块、改值历史、记忆面板、知识空间、检索评测、周复盘
 - [ ] 远程 MCP（HTTP/SSE）与工具级权限配置
 - [ ] Windows 安装包
 

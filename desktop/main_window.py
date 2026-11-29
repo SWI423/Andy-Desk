@@ -7,6 +7,7 @@
 """
 
 import json
+import os
 import threading
 from datetime import datetime
 
@@ -18,11 +19,11 @@ from PyQt6.QtWidgets import (
     QLabel, QDialog, QFormLayout, QComboBox, QDateTimeEdit, QTimeEdit,
     QCheckBox, QTextEdit, QMessageBox, QAbstractItemView, QHeaderView,
     QStackedWidget, QApplication, QDialogButtonBox, QFrame, QScrollArea,
-    QSizePolicy, QGraphicsDropShadowEffect,
+    QSizePolicy, QGraphicsDropShadowEffect, QDoubleSpinBox, QFileDialog,
 )
 
 from config import APP_NAME, DOMAINS, ensure_dirs
-from core import db, tasks, scheduler, voice, asr
+from core import db, tasks, scheduler, voice, asr, memory, rag
 from core.agent_runtime import AgentRuntime
 
 
@@ -706,6 +707,341 @@ class ChatView(QScrollArea):
                 pass
 
 
+# ============ 记忆面板 ============
+
+class MemoryDialog(QDialog):
+    """手动纠正一条记忆：内容、类别、置信度。"""
+
+    def __init__(self, fact: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("编辑记忆")
+        self.setMinimumWidth(420)
+        lay = QVBoxLayout(self)
+        form = QFormLayout()
+        self.block_box = QComboBox()
+        for key in memory.MEMORY_BLOCKS:
+            self.block_box.addItem(memory.BLOCK_LABELS[key], key)
+        idx = self.block_box.findData(fact.get("block", "human"))
+        self.block_box.setCurrentIndex(max(0, idx))
+        form.addRow("记忆类别", self.block_box)
+
+        self.object_edit = QTextEdit()
+        self.object_edit.setPlainText(fact.get("object", ""))
+        self.object_edit.setFixedHeight(84)
+        form.addRow("记忆内容", self.object_edit)
+
+        self.conf_box = QDoubleSpinBox()
+        self.conf_box.setRange(0.10, 1.00)
+        self.conf_box.setSingleStep(0.05)
+        self.conf_box.setDecimals(2)
+        self.conf_box.setValue(float(fact.get("confidence", 0.8)))
+        form.addRow("置信度", self.conf_box)
+        lay.addLayout(form)
+
+        hint = QLabel("修改后会保留旧值历史；停用不会删除内容。")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay.addWidget(buttons)
+
+    def values(self) -> dict:
+        return {
+            "object": self.object_edit.toPlainText().strip(),
+            "block": self.block_box.currentData(),
+            "confidence": self.conf_box.value(),
+        }
+
+
+class MemoryPage(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        filt = QHBoxLayout()
+        self.block_box = QComboBox()
+        self.block_box.addItem("全部类别", None)
+        for key in memory.MEMORY_BLOCKS:
+            self.block_box.addItem(memory.BLOCK_LABELS[key], key)
+        self.block_box.currentIndexChanged.connect(lambda _: self.refresh())
+        filt.addWidget(self.block_box)
+
+        self.status_box = QComboBox()
+        for label, value in (("全部状态", "all"), ("有效", "active"),
+                             ("已停用", "disabled"), ("已被替代", "superseded")):
+            self.status_box.addItem(label, value)
+        self.status_box.currentIndexChanged.connect(lambda _: self.refresh())
+        filt.addWidget(self.status_box)
+        filt.addStretch(1)
+        refresh_btn = QPushButton("刷新")
+        refresh_btn.clicked.connect(self.refresh)
+        filt.addWidget(refresh_btn)
+        lay.addLayout(filt)
+
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("muted")
+        lay.addWidget(self.count_label)
+
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["内容", "类别", "来源·置信", "更新时间", "状态"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(1, 64)
+        self.table.setColumnWidth(2, 112)
+        self.table.setColumnWidth(3, 88)
+        self.table.setColumnWidth(4, 72)
+        self.table.doubleClicked.connect(lambda _: self.edit_memory())
+        lay.addWidget(self.table, 1)
+
+        row = QHBoxLayout()
+        for text, slot, name in (
+            ("编辑", self.edit_memory, ""),
+            ("停用/启用", self.toggle_status, ""),
+            ("历史", self.show_history, ""),
+            ("删除", self.delete_memory, "danger"),
+        ):
+            b = QPushButton(text)
+            if name:
+                b.setObjectName(name)
+            b.clicked.connect(slot)
+            row.addWidget(b)
+        lay.addLayout(row)
+
+        self.refresh()
+
+    def refresh(self):
+        block = self.block_box.currentData()
+        status = self.status_box.currentData()
+        rows = memory.list_memory(block=block, status=status, limit=300)
+        self.table.setRowCount(len(rows))
+        colors = {"active": "#2f7d62", "disabled": "#8a8f8b", "superseded": "#b45309"}
+        status_labels = {"active": "有效", "disabled": "已停用", "superseded": "已被替代"}
+        for i, r in enumerate(rows):
+            item = QTableWidgetItem(r["object"])
+            item.setData(Qt.ItemDataRole.UserRole, r["id"])
+            self.table.setItem(i, 0, item)
+            self.table.setItem(i, 1, QTableWidgetItem(
+                memory.BLOCK_LABELS.get(r.get("block"), "其他")))
+            self.table.setItem(i, 2, QTableWidgetItem(
+                f"{memory.SOURCE_LABELS.get(r.get('source'), r.get('source') or '-')} "
+                f"· {float(r.get('confidence') or 0):.2f}"))
+            self.table.setItem(i, 3, QTableWidgetItem(
+                (r.get("updated_at") or "")[5:16].replace("T", " ")))
+            st = QTableWidgetItem(status_labels.get(r.get("status"), r.get("status") or "-"))
+            st.setForeground(QColor(colors.get(r.get("status"), "#333333")))
+            self.table.setItem(i, 4, st)
+
+        stats = memory.memory_stats()
+        active = sum(v["active"] for v in stats.values())
+        disabled = sum(v["disabled"] for v in stats.values())
+        superseded = sum(v["superseded"] for v in stats.values())
+        self.count_label.setText(
+            f"有效 {active} 条 · 停用 {disabled} 条 · 历史替代 {superseded} 条")
+
+    def current_id(self):
+        r = self.table.currentRow()
+        if r < 0:
+            return None
+        item = self.table.item(r, 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def edit_memory(self):
+        fid = self.current_id()
+        if not fid:
+            QMessageBox.information(self, "提示", "先选中一条记忆")
+            return
+        fact = memory.get_memory(fid)
+        if not fact:
+            return
+        dlg = MemoryDialog(fact, parent=self)
+        if dlg.exec():
+            values = dlg.values()
+            r = memory.update_memory(fid, **values)
+            if not r.get("ok"):
+                QMessageBox.warning(self, "没改成", r.get("error") or "未知错误")
+                return
+            self.refresh()
+            self.changed.emit()
+
+    def toggle_status(self):
+        fid = self.current_id()
+        if not fid:
+            QMessageBox.information(self, "提示", "先选中一条记忆")
+            return
+        fact = memory.get_memory(fid)
+        if not fact:
+            return
+        if fact["status"] == "superseded":
+            QMessageBox.information(self, "提示", "这条已被新记忆替代，不能直接启用。")
+            return
+        target = "disabled" if fact["status"] == "active" else "active"
+        memory.set_memory_status(fid, target)
+        self.refresh()
+        self.changed.emit()
+
+    def show_history(self):
+        fid = self.current_id()
+        if not fid:
+            return
+        revs = memory.memory_revisions(fid)
+        if not revs:
+            QMessageBox.information(self, "历史", "这条记忆还没有修改记录。")
+            return
+        lines = [f"{r['changed_at']}  {r['old_object'] or '—'} → {r['new_object']}"
+                 f"（{r['reason']}）" for r in revs]
+        QMessageBox.information(self, "记忆历史", "\n".join(lines[:12]))
+
+    def delete_memory(self):
+        fid = self.current_id()
+        if not fid:
+            return
+        fact = memory.get_memory(fid)
+        if not fact:
+            return
+        if QMessageBox.question(
+                self, "删除记忆",
+                f"确定永久删除「{fact['object']}」？\n如果只是不想再用，建议选“停用”。"
+        ) == QMessageBox.StandardButton.Yes:
+            memory.delete_memory(fid)
+            self.refresh()
+            self.changed.emit()
+
+
+# ============ 知识空间 ============
+
+class KnowledgePage(QWidget):
+    changed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 8, 8, 8)
+        lay.setSpacing(6)
+
+        row = QHBoxLayout()
+        self.space_box = QComboBox()
+        for s in rag.KNOWLEDGE_SPACES:
+            self.space_box.addItem(s, s)
+        self.space_box.currentIndexChanged.connect(lambda _: self.refresh())
+        row.addWidget(QLabel("空间"))
+        row.addWidget(self.space_box)
+        row.addStretch(1)
+        import_btn = QPushButton("导入文档")
+        import_btn.setObjectName("primary")
+        import_btn.clicked.connect(self.import_docs)
+        row.addWidget(import_btn)
+        lay.addLayout(row)
+
+        self.count_label = QLabel("")
+        self.count_label.setObjectName("muted")
+        lay.addWidget(self.count_label)
+
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["文档", "空间", "片段", "导入时间"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(1, 58)
+        self.table.setColumnWidth(2, 52)
+        self.table.setColumnWidth(3, 112)
+        self.table.doubleClicked.connect(lambda _: self.show_doc())
+        lay.addWidget(self.table, 1)
+
+        buttons = QHBoxLayout()
+        view_btn = QPushButton("查看片段")
+        view_btn.clicked.connect(self.show_doc)
+        buttons.addWidget(view_btn)
+        del_btn = QPushButton("删除文档")
+        del_btn.setObjectName("danger")
+        del_btn.clicked.connect(self.delete_doc)
+        buttons.addWidget(del_btn)
+        buttons.addStretch(1)
+        lay.addLayout(buttons)
+
+        hint = QLabel("支持 PDF / DOCX / MD / TXT；同一空间重复文件不会重复入库。")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        lay.addWidget(hint)
+        self.refresh()
+
+    def refresh(self):
+        space = self.space_box.currentData()
+        rows = rag.list_docs(space)
+        self.table.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            item = QTableWidgetItem(r["title"])
+            item.setData(Qt.ItemDataRole.UserRole, r["id"])
+            item.setToolTip(r.get("filename") or "")
+            self.table.setItem(i, 0, item)
+            self.table.setItem(i, 1, QTableWidgetItem(r["space"]))
+            self.table.setItem(i, 2, QTableWidgetItem(str(r["chunks"])))
+            self.table.setItem(i, 3, QTableWidgetItem(
+                (r["updated_at"] or "")[5:16].replace("T", " ")))
+        stats = rag.knowledge_stats()
+        spaces = " · ".join(f"{k} {v}" for k, v in stats["spaces"].items())
+        self.count_label.setText(
+            f"共 {stats['docs']} 份文档 / {stats['chunks']} 个片段　{spaces}")
+
+    def current_id(self):
+        r = self.table.currentRow()
+        if r < 0:
+            return None
+        item = self.table.item(r, 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def import_docs(self):
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "导入知识文档", "",
+            "文档 (*.pdf *.docx *.md *.txt);;所有文件 (*)")
+        if not files:
+            return
+        space = self.space_box.currentData()
+        added, skipped, errors = 0, 0, []
+        for f in files:
+            r = rag.import_file(f, space=space)
+            if not r.get("ok"):
+                errors.append(f"{os.path.basename(f)}：{r.get('error')}")
+            elif r.get("action") in ("created", "updated"):
+                added += 1
+            else:
+                skipped += 1
+        self.refresh()
+        self.changed.emit()
+        msg = f"导入完成：新增/更新 {added} 份，跳过重复 {skipped} 份"
+        if errors:
+            msg += "\n\n" + "\n".join(errors[:5])
+        QMessageBox.information(self, "知识空间", msg)
+
+    def show_doc(self):
+        did = self.current_id()
+        if not did:
+            return
+        chunks = rag.get_chunks(did, limit=8)
+        text = "\n\n".join(f"#{c['seq']} {c['text'][:300]}" for c in chunks)
+        QMessageBox.information(self, "文档片段", text or "没有可读片段")
+
+    def delete_doc(self):
+        did = self.current_id()
+        if not did:
+            return
+        if QMessageBox.question(self, "删除文档", "删除这份文档及其所有片段？") \
+                == QMessageBox.StandardButton.Yes:
+            rag.delete_doc(did)
+            self.refresh()
+            self.changed.emit()
+
+
 # ============ 主窗口 ============
 
 class BaymaxWindow(QMainWindow):
@@ -886,6 +1222,14 @@ class BaymaxWindow(QMainWindow):
         self.reminder_page.changed.connect(self._refresh_all)
         self.tabs.addTab(self.reminder_page, "提醒")
 
+        self.memory_page = MemoryPage()
+        self.memory_page.changed.connect(self._refresh_all)
+        self.tabs.addTab(self.memory_page, "记忆")
+
+        self.knowledge_page = KnowledgePage()
+        self.knowledge_page.changed.connect(self._refresh_all)
+        self.tabs.addTab(self.knowledge_page, "知识")
+
         lv.addWidget(self.tabs, 1)
 
         done_row = QHBoxLayout()
@@ -1007,6 +1351,8 @@ class BaymaxWindow(QMainWindow):
         for p in self.pages.values():
             p.refresh()
         self.reminder_page.refresh()
+        self.memory_page.refresh()
+        self.knowledge_page.refresh()
         self._refresh_status()
 
     def _refresh_status(self):
@@ -1317,7 +1663,8 @@ class BaymaxWindow(QMainWindow):
     def _on_reminder(self, payload: dict):
         content = payload.get("content", "")
         prefix = "补发" if payload.get("type") == "catch_up" else "提醒"
-        self.chat.add_notice(f"⏰ {prefix}：{content}")
+        if getattr(self, "chat", None) is not None:
+            self.chat.add_notice(f"⏰ {prefix}：{content}")
         self.toast.setText(f"⏰ {prefix}：{content}")
         self.toast.show()
         self._toast_timer.start(8000)

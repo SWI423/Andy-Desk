@@ -96,10 +96,56 @@ CREATE TABLE IF NOT EXISTS semantic_facts (
     confidence   REAL NOT NULL DEFAULT 0.8,
     source_event_id INTEGER,
     created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    block        TEXT NOT NULL DEFAULT 'human',   -- persona/human/projects/episodic/procedural
+    source       TEXT NOT NULL DEFAULT 'rule',    -- rule/model/user/import
+    status       TEXT NOT NULL DEFAULT 'active',  -- active/disabled/superseded
+    valid_from   TEXT,
+    valid_to     TEXT,
+    superseded_by INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_facts_pred ON semantic_facts(predicate);
 CREATE INDEX IF NOT EXISTS idx_facts_domain ON semantic_facts(domain);
+
+-- 每次事实内容变化都留一条修订，保证“旧值何时被替换”可追溯
+CREATE TABLE IF NOT EXISTS memory_revisions (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    fact_id     INTEGER NOT NULL,
+    old_object  TEXT,
+    new_object  TEXT,
+    old_confidence REAL,
+    new_confidence REAL,
+    reason      TEXT NOT NULL DEFAULT 'update',
+    changed_at  TEXT NOT NULL,
+    FOREIGN KEY (fact_id) REFERENCES semantic_facts(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_revisions_fact ON memory_revisions(fact_id, changed_at);
+
+-- ================= 知识空间：文档与片段 =================
+CREATE TABLE IF NOT EXISTS knowledge_docs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    space       TEXT NOT NULL DEFAULT '课程',
+    title       TEXT NOT NULL,
+    filename    TEXT NOT NULL,
+    path        TEXT,
+    sha256      TEXT NOT NULL,
+    chars       INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_space_sha
+    ON knowledge_docs(space, sha256);
+CREATE INDEX IF NOT EXISTS idx_knowledge_space ON knowledge_docs(space);
+
+CREATE TABLE IF NOT EXISTS knowledge_chunks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id      INTEGER NOT NULL,
+    seq         INTEGER NOT NULL,
+    text        TEXT NOT NULL,
+    created_at  TEXT NOT NULL,
+    FOREIGN KEY (doc_id) REFERENCES knowledge_docs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_doc ON knowledge_chunks(doc_id, seq);
 
 -- ================= 摘要层（V1.0 启用）=================
 CREATE TABLE IF NOT EXISTS session_summary (
@@ -165,11 +211,45 @@ CREATE TABLE IF NOT EXISTS user_profile (
 """
 
 
+def _migrate_semantic_facts(conn: sqlite3.Connection) -> None:
+    """给旧库补 Phase 1 记忆块字段，并把历史事实归档到合理类别。"""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(semantic_facts)").fetchall()}
+    is_legacy = "block" not in cols
+    additions = {
+        "block": "TEXT NOT NULL DEFAULT 'human'",
+        "source": "TEXT NOT NULL DEFAULT 'rule'",
+        "status": "TEXT NOT NULL DEFAULT 'active'",
+        "valid_from": "TEXT",
+        "valid_to": "TEXT",
+        "superseded_by": "INTEGER",
+    }
+    for name, ddl in additions.items():
+        if name not in cols:
+            conn.execute(f"ALTER TABLE semantic_facts ADD COLUMN {name} {ddl}")
+
+    conn.execute(
+        """UPDATE semantic_facts SET block = CASE
+               WHEN predicate = 'name' THEN 'persona'
+               WHEN predicate = 'project' OR predicate LIKE 'project_%' THEN 'projects'
+               WHEN predicate IN ('exam_anchor','work_anchor','schedule_anchor','event','decision') THEN 'episodic'
+               WHEN predicate IN ('procedure','rule','workflow','assistant_preference') THEN 'procedural'
+               ELSE 'human' END
+           WHERE block IS NULL OR block = '' OR block = 'human'"""
+    ) if is_legacy else None
+    conn.execute(
+        "UPDATE semantic_facts SET valid_from = COALESCE(valid_from, created_at)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_facts_block_status ON semantic_facts(block, status)"
+    )
+
+
 def init_db() -> bool:
     """建表（幂等）"""
     with _LOCK:
         conn = get_conn()
         conn.executescript(SCHEMA)
+        _migrate_semantic_facts(conn)
         conn.commit()
     return True
 
