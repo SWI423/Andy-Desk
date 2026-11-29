@@ -987,8 +987,15 @@ class MessageBubble(QFrame):
             self.body.setText(self.body.text() + text)
             self.raw_text += text
         if self.meta is not None and not self.meta.isVisible():
-            self.meta.setText(f"{now_hm()} · function calling")
+            self.meta.setText(now_hm())
             self.meta.show()
+
+    def set_meta(self, text: str):
+        """补齐这一轮的真实信息（比如调了哪些工具），别让脚注说假话。"""
+        if self.meta is None or not text:
+            return
+        self.meta.setText(text)
+        self.meta.show()
 
     def finish(self):
         """流结束后把 Markdown 排成富文本；流式阶段保持纯文本，避免反复重排。"""
@@ -1031,6 +1038,7 @@ class ChatView(QScrollArea):
 
         self._bubbles = []
         self._current = None
+        self._last_assistant = None
         self._current_row = None
         self.samples = self._build_samples()
         self.vbox.addWidget(self.samples)
@@ -1105,6 +1113,7 @@ class ChatView(QScrollArea):
     def begin_assistant(self) -> MessageBubble:
         self.finish_assistant()
         self._current = self._add("assistant")
+        self._last_assistant = self._current
         self._current_row = self.vbox.itemAt(self.vbox.count() - 1).layout()
         return self._current
 
@@ -1125,6 +1134,11 @@ class ChatView(QScrollArea):
 
     def add_meta(self, text: str):
         return self._add("meta", text)
+
+    def set_last_meta(self, text: str):
+        """给最近一条 Andy 气泡补脚注（例如“调用了 overview_today”）。"""
+        if self._last_assistant is not None:
+            self._last_assistant.set_meta(text)
 
     def plain_text(self) -> str:
         """给冒烟测试/日志用的纯文本快照，不是界面渲染路径。"""
@@ -2379,6 +2393,12 @@ class BaymaxWindow(QMainWindow):
             # 硬拦截/直接返回，不经过流式分片
             self._on_chunk(reply)
         self.chat.finish_assistant()
+        if event.get("tools_called"):
+            names = list(dict.fromkeys(event["tools_called"]))
+            shown = "、".join(names)
+            if len(shown) > 36:
+                shown = f"{len(names)} 个工具"
+            self.chat.set_last_meta(f"{now_hm()} · 调用了 {shown}")
         self._set_activity("")
         self.stop_btn.hide()
         self.send_btn.setEnabled(True)

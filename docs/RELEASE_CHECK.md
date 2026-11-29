@@ -15,6 +15,7 @@
 | Andy 输出排版 | 流式阶段纯文本；结束后把 Markdown 段落、粗体、行内代码、代码块、标题、列表转富文本，HTML 先转义 |
 | 说“删光提醒”却还剩一条 | 新增 `reminder_delete` 工具（按 id/内容/全部），`reminder_list` 默认含停用并返回 `enabled`；英文完成声明也纳入拦截 |
 | 问“今天有什么安排”答不出来 | 新增 `core/agenda.py`：`overview_today` 支持 today/tomorrow/week 并返回提醒内容；明细直接注入【今日状态】；日程意图首轮锁定工具；“我无法提供/你自己去看任务列表”这类假不会用本地汇总替换 |
+| 气泡脚注总写 function calling | 脚注默认只显示时间；真调了工具才补“调用了 overview_today”。截图里那一轮 `tools_called` 为空，脚注却写 function calling，等于替模型圆谎 |
 
 ## 1. 自动化回归
 
