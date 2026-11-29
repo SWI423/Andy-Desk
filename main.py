@@ -131,6 +131,19 @@ def run_cli(voice_on: bool = False):
             voice.speaker.speak(res.get("reply", ""))
 
 
+def _apply_app_icon(app) -> None:
+    """窗口与任务栏图标：开发态取仓库 resources/，打包态取 sys._MEIPASS/resources"""
+    import os
+    from PyQt6.QtGui import QIcon
+    base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
+    for name in ("andy_icon.ico", "andy_icon.png"):
+        path = os.path.join(base, "resources", name)
+        if os.path.isfile(path):
+            app.setWindowIcon(QIcon(path))
+            return
+    logger.warning("[main] 没找到应用图标（resources/andy_icon.*）")
+
+
 def run_gui(selftest: bool = False, setup: bool = False):
     from PyQt6.QtCore import QTimer
     from PyQt6.QtWidgets import QApplication
@@ -140,6 +153,7 @@ def run_gui(selftest: bool = False, setup: bool = False):
     app = QApplication(sys.argv)
     app.setApplicationName("Baymax")
     app.setStyleSheet(STYLE)
+    _apply_app_icon(app)
 
     # 首次启动向导：缺 Key 或还没建档时先问一句，不让人对着空窗口猜
     from desktop.wizard import SetupWizard, needs_setup

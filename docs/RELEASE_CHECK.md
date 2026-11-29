@@ -16,6 +16,8 @@
 | 说“删光提醒”却还剩一条 | 新增 `reminder_delete` 工具（按 id/内容/全部），`reminder_list` 默认含停用并返回 `enabled`；英文完成声明也纳入拦截 |
 | 问“今天有什么安排”答不出来 | 新增 `core/agenda.py`：`overview_today` 支持 today/tomorrow/week 并返回提醒内容；明细直接注入【今日状态】；日程意图首轮锁定工具；“我无法提供/你自己去看任务列表”这类假不会用本地汇总替换 |
 | 气泡脚注总写 function calling | 脚注默认只显示时间；真调了工具才补“调用了 overview_today”。截图里那一轮 `tools_called` 为空，脚注却写 function calling，等于替模型圆谎 |
+| “删除提醒的内容”答成英文、还念参数名 | 删除意图缺目标时本地先列候选问一句（`brain.reminder_delete_needs_target`），不调模型；模型把 `reminder_id/content` 念给用户的问题用提示词和兜底清单双重拦；`force_tool_for` 支持省略“提醒”二字的说法（“删掉交电费”） |
+| 应用没有自定义图标 | 新增 `resources/andy_icon.png`（1024）与 `resources/andy_icon.ico`（16–256 七档）；`main._apply_app_icon` 设窗口/任务栏图标，`andy.spec` 用 ico 作 exe 资源 |
 
 ## 1. 自动化回归
 
@@ -23,7 +25,7 @@
 python -m pytest tests -q
 ```
 
-结果：**213 passed**（21.62 秒）。新增 `tests/test_reminder_edit.py` 7 项：提醒编辑保留停用状态、空内容拒绝、默认铃声生成、清单含停用、全删、同名拒绝猜、删除/查看意图锁定、英文完成声明拦截。新增 `tests/test_agenda.py` 8 项：范围与意图识别、任务与提醒合并、空范围明说“没有”、工具返回提醒内容、上下文注入明细、日程意图锁定工具、假不会识别、假不会回复被本地汇总替换。
+结果：**217 passed**（19.44 秒）。新增 `tests/test_reminder_edit.py` 7 项：提醒编辑保留停用状态、空内容拒绝、默认铃声生成、清单含停用、全删、同名拒绝猜、删除/查看意图锁定、英文完成声明拦截。新增 `tests/test_agenda.py` 8 项：范围与意图识别、任务与提醒合并、空范围明说“没有”、工具返回提醒内容、上下文注入明细、日程意图锁定工具、假不会识别、假不会回复被本地汇总替换。新增 `tests/test_reminder_delete_intent.py` 4 项：缺目标识别、缺目标不调模型且列候选、指定目标但模型拒调时回退候选、省略“提醒”二字的删除意图仍锁定工具。
 
 专项：
 
@@ -41,7 +43,7 @@ python scripts/check_package_deps.py
 
 | 项目 | 结果 |
 |---|---|
-| 产物 | `dist\Andy\Andy.exe`，onedir，191.4 MB |
+| 产物 | `dist\Andy\Andy.exe`，onedir，192.9 MB（含应用图标资源） |
 | 冒烟 | 10/10 通过，自检约 8.7 秒退出 |
 | 数据落盘 | 数据库、日志、截图、能力目录全部在 `ANDY_HOME`，未写回 exe 目录 |
 | 静态依赖 | 250 个 PE、232 个包内二进制，全部 DLL 可由包内/系统目录/API Set 满足 |

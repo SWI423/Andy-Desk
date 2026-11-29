@@ -42,6 +42,10 @@ resources = os.path.join(ROOT, "resources")
 if os.path.isdir(resources):
     datas.append((resources, "resources"))
 
+# 应用图标：exe 资源用 .ico，窗口/任务栏用 resources/andy_icon.png（随 datas 一起进包）
+_icon = os.path.join(resources, "andy_icon.ico")
+app_icon = _icon if os.path.isfile(_icon) else None
+
 a = Analysis(
     [os.path.join(ROOT, "main.py")],
     pathex=[ROOT],
@@ -68,6 +72,7 @@ exe = EXE(
     strip=False,
     upx=False,
     console=False,
+    icon=app_icon,
     disable_windowed_traceback=False,
 )
 

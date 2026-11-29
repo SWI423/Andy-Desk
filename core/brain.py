@@ -259,13 +259,31 @@ _WRITE_TOOLS = {"task_create", "task_update", "task_breakdown",
                 "desktop_open", "desktop_screenshot", "desktop_click"}
 
 
+def _mentions_reminder_content(text: str) -> bool:
+    """句子里有没有点到某条真实提醒（用户常省略“提醒”二字，直接说“删掉交电费”）"""
+    t = text or ""
+    try:
+        from core import scheduler
+        rows = scheduler.list_reminders(enabled_only=False)
+    except Exception:
+        return False
+    for r in rows:
+        content = str(r.get("content") or "").strip()
+        if content and content in t:
+            return True
+        if re.search(rf"#?\b{int(r['id'])}\b", t):
+            return True
+    return False
+
+
 def force_tool_for(text: str):
     """意图很明确时直接锁定工具名，避免模型自作主张换成闲聊"""
     t = text or ""
     if any(k in t for k in _REMINDER_KW) and _CLOCK_PAT.search(t):
         return "reminder_create"
-    # 提醒的删除/查看必须真调工具，不能只靠模型自由发挥
-    if "提醒" in t and any(k in t for k in ("删", "清空", "清理", "取消", "去掉")):
+    # 提醒的删除/查看必须真调工具，不能只靠模型自由发挥。
+    # 注意：用户常省略“提醒”二字（“删掉交电费”），命中真实提醒内容也算。
+    if any(k in t for k in _DELETE_KW) and ("提醒" in t or _mentions_reminder_content(t)):
         return "reminder_delete"
     if "提醒" in t and any(k in t for k in ("哪些", "看看", "列出", "还有", "查一下", "查看")):
         return "reminder_list"
@@ -289,6 +307,66 @@ def force_tool_for(text: str):
 def looks_like_write(text: str) -> bool:
     """用户这句话是不是要求落库（决定首轮是否强制模型调工具）"""
     return force_tool_for(text) is not None
+
+
+# ---------- 删除提醒但没给目标：先列出来问一句，不交给模型自由发挥 ----------
+
+_DELETE_KW = ("删", "清空", "清理", "去掉", "取消")
+_ALL_TARGET_KW = ("全部", "所有", "都删", "全删", "一条不留", "清空", "全都")
+
+
+def reminder_delete_needs_target(text: str):
+    """要删提醒、但没说是哪条 -> 返回候选；有明确目标（提到内容/编号/全部）返回 None。
+
+    为什么在本地判：这类句子（“删除提醒的内容”）没有目标，模型拿到
+    reminder_delete 的 schema 只会把参数名念给用户听（“用 reminder_id 或 content”），
+    既没办事又漏了内部字段名。缺目标时正确动作是列出候选问一句。
+    """
+    t = (text or "").strip()
+    if "提醒" not in t or not any(k in t for k in _DELETE_KW):
+        return None
+    if any(k in t for k in _ALL_TARGET_KW):
+        return None
+    try:
+        from core import scheduler
+        rows = scheduler.list_reminders(enabled_only=False)
+    except Exception as e:
+        logger.warning("[brain] 读取提醒失败: %s", e)
+        return None
+    if not rows:
+        return None
+    for r in rows:
+        content = str(r.get("content") or "").strip()
+        if content and content in t:
+            return None
+        if re.search(rf"#?\b{int(r['id'])}\b", t):
+            return None
+    return rows
+
+
+def reminder_pick_reply(rows: list, lang: str = "zh") -> str:
+    """把“删哪条”问清楚，顺手把现有提醒念出来"""
+    lines = []
+    for r in rows[:6]:
+        nxt = (r.get("next_fire_at") or "").strip()
+        when = ""
+        if nxt:
+            date_part, _, time_part = nxt.partition(" ")
+            short = date_part[5:] if len(date_part) >= 10 else date_part
+            when = f"{short} {time_part[:5]}".strip()
+        rule = str(r.get("rule_desc") or "")
+        extra = f"，{rule}" if rule.startswith(("每天", "每周", "每月")) else ""
+        if not r.get("enabled"):
+            extra += "，已停用"
+        text = r["content"]
+        lines.append(f"- {text}（{when}{extra}）" if when else f"- {text}{extra}")
+    if lang == "en":
+        head = f"Which one should I delete? You have {len(rows)} reminder(s):"
+        tail = "Tell me the one to delete, or say \"delete all\"."
+    else:
+        head = f"要删哪一条？现在有 {len(rows)} 条提醒："
+        tail = "告诉我删哪条，或者说「全删」。"
+    return "\n".join([head] + lines + [tail])
 
 
 def claims_done(reply: str) -> bool:
@@ -437,6 +515,21 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
         return {"reply": basic, "tools_called": [],
                 "context_meta": {"intercepted": "basic_time"}, "error": None,
                 "cancelled": False}
+
+    # 1.2 删除提醒但没说是哪条：本地列出候选问一句。
+    # 交给模型只会让它把 reminder_id/content 这些参数名念给用户，事也没办。
+    pending_delete = reminder_delete_needs_target(text)
+    if pending_delete:
+        reply = reminder_pick_reply(
+            pending_delete, _reply_lang(voice.current_language_mode(), text))
+        memory.log_event("user", text)
+        memory.log_event("assistant", reply)
+        _emit(on_event, "done", reply=reply, tools_called=[], tool_results=[],
+              context_meta={"intercepted": "reminder_delete_target"},
+              context_preview="", error=None, cancelled=False)
+        return {"reply": reply, "tools_called": [], "tool_results": [],
+                "context_meta": {"intercepted": "reminder_delete_target"},
+                "error": None, "cancelled": False}
 
     # 2. 先取历史（避免把本轮输入重复注入），再落用户事件 + 规则抽事实
     history = memory.recent_events(limit=HISTORY_LIMIT * 2, session_id=session_id)
@@ -602,7 +695,7 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
 
         # 4.1 假报喜拦截：回复说"已办好"但没有任何成功的写操作 -> 丢历史重试
         # 提醒意图被锁了工具却零调用，即使回复只是"每天8:30叫你"这种承诺，也算没落地
-        forced_no_call = (force_name == "reminder_create" and not results
+        forced_no_call = (force_name in _WRITE_TOOLS and not results
                           and not (reply or "").strip().endswith(("？", "?")))
         if (expect_write and (claims_done(reply) or forced_no_call)
                 and not (_has_write_success(results) or fact_written)):
@@ -649,6 +742,17 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
         data = agenda.collect(agenda_scope)
         reply = agenda.render(data, reply_lang)
         logger.warning("[brain] 日程问题答成“看不到”，改用本地汇总：%s", data["counts"])
+
+    # 4.3 锁定删除工具却一次都没调：不要让模型把参数名念给用户，直接列出候选问一句
+    if force_name == "reminder_delete" and not called and not cancelled:
+        try:
+            from core import scheduler
+            rows = scheduler.list_reminders(enabled_only=False)
+        except Exception:
+            rows = []
+        if rows:
+            reply = reminder_pick_reply(rows, reply_lang)
+            logger.warning("[brain] 删除提醒但没调工具，改用本地候选清单")
 
     if cancelled:
         result = {
