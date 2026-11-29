@@ -218,6 +218,7 @@ python scripts/smoke_core.py            # 核心链路（独立库 data/smoke_<�
 python scripts/smoke_core.py --no-llm   # 只测本地逻辑，不调模型、不联网
 python scripts/smoke_gui.py             # GUI 全流程 + 截图（独立库）
 python scripts/smoke_package.py         # 打包产物冒烟：临时 ANDY_HOME 跑 --selftest
+python scripts/check_package_deps.py    # 打包产物静态依赖：DLL 是否都由包内/系统满足
 python scripts/check_retrieval.py       # 关键词 / 向量 / 混合检索对照
 python scripts/functional_audit.py      # 67 项离线功能审计（不调模型）
 python scripts/memory_eval.py           # 记忆检索 R@1 / R@3 / MRR / 噪声
@@ -496,6 +497,8 @@ python scripts/smoke_package.py       # 用临时 ANDY_HOME 跑 --selftest 并�
 | 本地全量 | D 盘 `pytest tests -q` | **192/192 PASS**（存量 106 + Phase 2 权限 11 / 审计 8 / 浏览 12 / 桌面 9 / 例程 18 + Phase 3 能力 12 / 路径 7 / 模型 9） |
 | 离线功能审计 | `scripts/functional_audit.py` | **67/67 PASS**（新增权限闸门、脱敏审计、白名单、能力目录、安静时段） |
 | 打包冒烟 | `scripts/smoke_package.py` | **10/10 PASS**：`dist/Andy/Andy.exe` 189.6 MB，8.3 秒自检退出，17 模块 OK，数据落 `ANDY_HOME` |
+| 产物静态依赖 | `scripts/check_package_deps.py` | **PASS**：245 个二进制、包内 227 个 DLL；6 个 `api-ms-win-*` API Set 全部可解析；VC 运行库已随包 |
+| 最小 PATH 运行 | 只留 `System32` + 临时 `ANDY_HOME` 跑 `--selftest` | **exit 0、10.8 秒、17 次 `: OK`、无 FAIL** |
 | 记忆检索评测 | `scripts/memory_eval.py` | 混合 **R@1 100% / R@3 100% / MRR 1.00 / 噪声 0.10** |
 | 记忆扩展复核 | `scripts/eval_memory.py --variant hybrid` | 39 条语料 / 15 问句 **hit@1 100%、MRR 1.00** |
 | 任务场景评测 | `scripts/task_eval.py` | 19 场景 **19/19 PASS**（首次跑出现过 1 次模型没填 `due_at`；隔离复测 2/2、二次全量 19/19，判定为模型波动而非代码缺陷） |

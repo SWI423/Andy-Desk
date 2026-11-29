@@ -41,9 +41,38 @@ conda 环境把运行时 DLL 放在 `Library\bin`（不在 `sys.path`），PyIns
 - 数据库/日志/能力目录都在 `USER_DATA_DIR`；升级只替换程序目录。
 - 首次启动会弹设置向导；`--selftest` 不弹，方便自动化冒烟。
 
+## 没有第二台电脑时怎么验
+
+“干净机器”要验的其实只有三件事：缺不缺 DLL、会不会偷偷用系统 Python、目标机策略拦不拦。前两件在本机就能严格验：
+
+```powershell
+# 1) 静态依赖：产物导入的 DLL 是否都能由 _internal / 系统目录 / 系统 API Set 满足
+python scripts/check_package_deps.py
+
+# 2) 砍掉 PATH，只留系统目录，用临时数据目录跑自检
+$tmp = Join-Path $env:TEMP "andy_clean"
+$env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+$env:ANDY_HOME = $tmp
+Start-Process .\dist\Andy\Andy.exe -ArgumentList '--selftest' -Wait
+```
+
+2026-11-29 实测：解析 245 个二进制（包内 227 个），仅 6 个 `api-ms-win-*` API Set，全部可解析，**PASS**；砍 PATH 后 exit 0、10.8 秒、17 次 `: OK`、无 FAIL。包内已带 `vcruntime140*.dll`、`msvcp140*.dll` 与 15 个 `api-ms-win-crt-*.dll`。
+
+第三件必须真机，可选：
+
+| 方式 | 成本 | 能额外发现 |
+|---|---|---|
+| 借一台电脑（U 盘拷 `dist\Andy`） | 5 分钟 | SmartScreen、杀软误报、首次向导、真实对话 |
+| VirtualBox/VMware + 微软 Win10/11 评估版 ISO | 一次性下载约 5GB，之后可复用 | 缺系统组件、无 Python 环境、纯净首次启动 |
+| 云 Windows 实例按小时计费 | 约几元/小时 | 同上，但省下载；注意选带桌面体验的镜像 |
+| GitHub Actions `windows-latest` | 免费 | 只能验 CI 重建的包，验不了本地这个包 |
+
+本机是 Windows 10 **家庭中文版**，没有 Windows 沙盒组件（家庭版不提供），Hyper-V 也不可用，所以沙盒路线走不通。
+
 ## 已知限制
 
 - 未签名，SmartScreen 会提示“未知发布者”。
 - Vosk 语音模型（约 42 MB）不随包分发，需要放到 `USER_DATA_DIR\models\vosk-model-small-cn-0.22`。
 - `desktop_click` 需要额外安装 `uiautomation`。
-- 只在当前这台 Windows 机器上做过启动冒烟，没有在“从未装过 Python 的干净机器”上验证。
+- 启动冒烟（`smoke_package.py` 10/10）与静态依赖核查都只在当前这台机器完成；**仍没在“从未装过 Python 的干净 Windows”上真机跑过**，见上一节的三条替代路线。
+

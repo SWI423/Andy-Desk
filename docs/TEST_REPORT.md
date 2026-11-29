@@ -31,6 +31,8 @@ Phase 2 验收：读放行、写与执行确认、拒绝不执行、账号默认
 | Phase 3 路径解耦 | `tests/test_paths.py` | `APP_DIR`/`USER_DATA_DIR` 分离、`ANDY_HOME` 覆盖、旧数据只复制不删除、目录创建 | **7/7 PASS** |
 | Phase 3 模型层 | `tests/test_llm.py` | 四 provider 解析、本地 provider 免 Key、`switch_to_fallback` 只切一次、客户端复用、`ping` 缺 Key 报错、结构自检 | **9/9 PASS** |
 | 打包冒烟 | `scripts/smoke_package.py` | 产物存在与体积、`--selftest` 退出码/耗时、临时 `ANDY_HOME` 下 DB/日志/截图/能力目录、未写回 exe 目录、17 次 `: OK` | **10/10 PASS**，189.6 MB，8.3 秒 |
+| 产物静态依赖 | `scripts/check_package_deps.py` | 用 pefile 解析 245 个 PE 的导入表，判断每个 DLL 能否由 `_internal`、`System32`、系统 API Set 满足 | **PASS**：227 个包内 DLL、6 个 API Set 全部可解析，VC 运行库随包 |
+| 最小 PATH 运行 | `PATH=System32` + 临时 `ANDY_HOME` | 排除“依赖系统 Python/conda” | **exit 0、10.8 秒、17 次 `: OK`** |
 | 记忆评测 | `scripts/memory_eval.py` | 24 条带时间戳语料 + 8 条噪声 + 10 个换说法问句；对比关键词/向量/混合三路，统计 R@1、R@3、MRR、噪声、耗时 | **混合 R@1 100%、R@3 100%、MRR 1.00、噪声 0.10** |
 | 记忆扩展复核 | `scripts/eval_memory.py --variant hybrid` | 另一套 39 条语料 + 15 个概括式/指代式问句，防止只在 10 问句上“刷分” | **hit@1 100%、hit@3 100%、MRR 1.00** |
 | 任务评测 | `scripts/task_eval.py` | 18 个真实模型场景、19 个断言：建任务/相对日期/查询/完成/开始/进度/拆解/提醒/每日提醒/重复/别名/偏好/身份/过去时间/一句话两件事 | **19/19 PASS** |
@@ -211,7 +213,7 @@ Phase 2 验收：读放行、写与执行确认、拒绝不执行、账号默认
 12. **知识检索是关键词打分，不是向量检索**：同义改写（“索引” vs “B+ 树”）召回不到；文档多了以后检索会线性变慢。当前没有 rerank、没有 OCR，扫描版 PDF 抽不到文字会明确报错。
 13. **知识来源只到片段级**：`[文档#片段]` 能回到第几段，但没有页码/字符偏移；同名文档会出现同名 citation，需要靠片段内容区分。
 14. **记忆块归类是规则映射**：未知 predicate 默认 `human`；用户手动改块后不会被自动改回，但自动抽取仍可能把临时事件归到稳定块。面板可纠正，暂未做模型分类。
-15. **打包产物没在干净机器上验证**：`scripts/smoke_package.py` 用的是本机（已装 conda、已装 VC 运行库）；没在“从未装过 Python”的 Windows 上跑过，不能保证不缺运行库、不触发 SmartScreen 之外的兼容问题。包也没有代码签名。
+15. **打包产物没在干净机器上验证**：已补两层替代验证——`check_package_deps.py` 静态核查 245 个 PE 的导入表（PASS，VC 运行库与 6 个 API Set 均可满足），以及把 `PATH` 砍到只剩 `System32` 后用临时 `ANDY_HOME` 跑通自检（exit 0、10.8 秒、17 次 `: OK`）。这两层能排除“缺非系统 DLL”和“偷偷用系统 Python”，但**排除不了目标机策略拦截、杀软误报、SmartScreen 与首次向导**；后四项仍需借一台电脑/虚拟机/云主机实测。包也没签名。
 16. **浏览器只读不执行 JS**：SPA/需登录页面只能拿到骨架 HTML；截图依赖本机 Edge/Chrome 的 headless 模式，没装浏览器就明确报错。真实联网抓取只做了离线单测（白名单/内网/重定向），没有跑过真实站点。
 17. **`desktop_click` 当前不可用**：`uiautomation` 未安装，工具会明确返回“不可用”，不会退化成按坐标点击。窗口置顶与截图可用。
 18. **权限确认会打断多步写操作**：一次对话里连续写多个任务会逐个弹确认；`auto` 模式可避免，但那条路径没有人工把关，只适合受信任脚本。
