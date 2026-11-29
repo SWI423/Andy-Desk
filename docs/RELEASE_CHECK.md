@@ -1,0 +1,112 @@
+# v1.0 发布验收记录
+
+日期：2026-11-30  
+环境：Windows 10.0.26200、Python 3.10.21（conda `baymax`）、PyInstaller 6.22.3
+
+## 0. 本轮体验修复（2026-11-30）
+
+| 反馈 | 落地 |
+|---|---|
+| 三线看板统计卡不能点 | 三张卡改为 `ClickableFrame`：今日到期/进行中弹任务清单，双击或“打开”跳到对应页并选中；待提醒直接切提醒页 |
+| 编辑任务时间改不了 | 截止拆成 `QDateEdit + QTimeEdit`，始终可编辑，加浅色日历、列表头与“今天/明天/明早”快捷按钮 |
+| 权限声明有边框、显眼 | 聊天中的等待确认改为居中浅灰 11.5px 无边框 `metaText`，不再用黄色边框气泡 |
+| 提醒不能编辑/没铃声 | 提醒页加“编辑”“铃声”；双击行或点提醒气泡进入编辑；铃声支持导入本地 wav/mp3/ogg/m4a、试听、恢复默认、关闭 |
+| 找不到模型密钥入口 | 顶部新增“设置”，复用三步向导；保存写用户目录 `.env`，模型/Key 改动后重启完全生效 |
+| Andy 输出排版 | 流式阶段纯文本；结束后把 Markdown 段落、粗体、行内代码、代码块、标题、列表转富文本，HTML 先转义 |
+| 说“删光提醒”却还剩一条 | 新增 `reminder_delete` 工具（按 id/内容/全部），`reminder_list` 默认含停用并返回 `enabled`；英文完成声明也纳入拦截 |
+
+## 1. 自动化回归
+
+```powershell
+python -m pytest tests -q
+```
+
+结果：**205 passed**（13.68 秒）。新增 `tests/test_reminder_edit.py` 7 项：提醒编辑保留停用状态、空内容拒绝、默认铃声生成、清单含停用、全删、同名拒绝猜、删除/查看意图锁定、英文完成声明拦截。
+
+专项：
+
+- `tests/test_mcp.py`：stdio、远程 HTTP、工具级 `deny`。
+- `tests/test_permissions.py`：级别策略、工具级 `allow/deny` 覆盖。
+- `tests/test_browser.py`：静态抓取、无头 DOM 回退、无浏览器降级。
+
+## 2. 打包产物
+
+```powershell
+pwsh packaging/build.ps1 -Clean
+python scripts/smoke_package.py
+python scripts/check_package_deps.py
+```
+
+| 项目 | 结果 |
+|---|---|
+| 产物 | `dist\Andy\Andy.exe`，onedir，191.4 MB |
+| 冒烟 | 10/10 通过，自检约 8.7 秒退出 |
+| 数据落盘 | 数据库、日志、截图、能力目录全部在 `ANDY_HOME`，未写回 exe 目录 |
+| 静态依赖 | 250 个 PE、232 个包内二进制，全部 DLL 可由包内/系统目录/API Set 满足 |
+| 桌面点击 | 打包后 `uiautomation` 根控件可访问，自检日志 `桌面控件点击: OK` |
+| 资源 | `_internal\resources\chevron_down.png` 已随包，日期下拉箭头不会丢 |
+
+打包注意：`uiautomation` 的 `bin\UIAutomationClient_VC140_*.dll` 必须随包收集（`andy.spec` 已用 `collect_data_files`），只加 `hiddenimports` 会在干净机器上缺 DLL。
+
+## 3. 最小环境启动（干净机替代验收）
+
+```powershell
+$env:PATH = "C:\Windows\system32;C:\Windows"
+$env:ANDY_HOME = "<全新空目录>"
+.\dist\Andy\Andy.exe --selftest
+```
+
+结果：退出码 0；17 个模块健康检查全 OK；`桌面控件点击: OK`；截图生成；模型配置与语音模型按预期提示缺失。
+
+**边界**：这是在同一台装过 Python 的机器上、用最小 `PATH` + 全新数据目录做的替代验收，**不等于**在真正没有 Python 的独立 Windows 上跑过。静态依赖检查已排除包外 DLL 依赖，但仍建议在一台干净机器或全新虚拟机做最终确认。
+
+## 4. 远程 MCP 与工具级权限
+
+已实现：
+
+- stdio 与 Streamable HTTP 两种传输；HTTP 支持 `application/json`、`text/event-stream`、`Mcp-Session-Id`。
+- `headers` 支持 `${ENV_VAR}` 展开。
+- `tools: {"工具名": "read|confirm|deny"}` 工具级覆盖，`deny` 在执行前直接拒绝。
+- `.env` 的 `TOOL_PERMISSIONS=工具:allow|confirm|deny` 可做全局工具级覆盖。
+
+示例见 `mcp_servers.example.json` 的 `remote_example`。
+
+## 5. 浏览器动态渲染
+
+静态正文少于 200 字或 `dynamic=true` 时，调用本机 Edge/Chrome：
+
+```text
+--headless=new --dump-dom --virtual-time-budget=4000
+```
+
+使用临时 profile，结束后清理；没有浏览器时保留静态结果并说明，不报“整页失败”。
+
+## 6. 安装器与代码签名（未产出二进制）
+
+已交付脚本：
+
+- `packaging/andy_installer.iss`：Inno Setup 6，装到 `%LOCALAPPDATA%\Programs\Andy`，不需要管理员，卸载不删用户数据。
+- `scripts/sign_build.ps1`：`signtool` 签名 + `verify /pa`。
+- `packaging/build.ps1 -Installer [-CertThumbprint <指纹>]`：构建后编译安装包，可选先签名。
+
+**未完成**：本机没有 `iscc.exe`、`signtool.exe` 和代码签名证书，因此 `Andy-Setup-1.0.0.exe` **没有实际编译**，exe **没有签名**。
+
+补做步骤：
+
+1. 安装 Inno Setup 6（`winget install JRSoftware.InnoSetup`）。
+2. 安装 Windows SDK 的 Signing Tools，或把 `signtool.exe` 加入 `PATH`。
+3. 准备代码签名证书，记下指纹（`Cert:\CurrentUser\My`）。
+4. 运行：
+
+```powershell
+pwsh packaging/build.ps1 -Clean -Installer -CertThumbprint <指纹>
+```
+
+没有证书时去掉 `-CertThumbprint`，只生成未签名安装包。
+
+## 7. 界面截图
+
+`logs/ui_shots_round2`：7 个页面、新建/编辑任务、编辑提醒、统计卡清单、设置向导、权限弹窗、日历弹层、默认窗口，共 18 张。  
+`logs/ui_empty_test`：空状态与 Toast。  
+行为核对：`python logs/_verify_round2.py`，输出 `ALL OK`（统计卡点击、日期/时间拼接、提醒编辑、气泡点击、Markdown 转义、设置入口、清单跳转）。  
+真实模型验证：`python logs/_live_delete_test.py`，在临时库建 2 条提醒后说“把提醒都删了，一条不留”，工具调用为 `reminder_delete {"all": true}`，删后清单为空。

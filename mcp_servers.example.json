@@ -11,6 +11,22 @@
       "allow_write": false,
       "assume_read_only": false,
       "timeout": 20
+    },
+    "remote_example": {
+      "transport": "http",
+      "url": "https://your-mcp-server.example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${MCP_REMOTE_TOKEN}"
+      },
+      "enabled": false,
+      "allow_write": true,
+      "timeout": 20,
+      "tools": {
+        "search": "read",
+        "fetch": "read",
+        "create_item": "confirm",
+        "delete_item": "deny"
+      }
     }
   }
 }

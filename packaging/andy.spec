@@ -9,7 +9,7 @@ Andy 打包配置（P3-4）
 import os
 import sys
 
-from PyInstaller.utils.hooks import collect_submodules
+from PyInstaller.utils.hooks import collect_submodules, collect_data_files
 
 ROOT = os.path.abspath(os.path.join(SPECPATH, ".."))
 
@@ -23,7 +23,8 @@ if os.path.isdir(_lib_bin):
             binaries.append((os.path.join(_lib_bin, _name), "."))
 
 hiddenimports = []
-for pkg in ("pyttsx3", "edge_tts", "vosk", "sounddevice", "pygame", "docx", "pypdf"):
+for pkg in ("pyttsx3", "edge_tts", "vosk", "sounddevice", "pygame", "docx", "pypdf",
+            "uiautomation", "comtypes"):
     try:
         hiddenimports += collect_submodules(pkg)
     except Exception:
@@ -31,6 +32,12 @@ for pkg in ("pyttsx3", "edge_tts", "vosk", "sounddevice", "pygame", "docx", "pyp
 hiddenimports += ["yaml", "dotenv"]
 
 datas = []
+# uiautomation 运行时按 __file__ 旁的 bin/ 目录加载 UIAutomationClient_VC140_*.dll，
+# 只加 hiddenimports 会把 DLL 漏掉（打包后 desktop_click 不可用）。
+try:
+    datas += collect_data_files("uiautomation")
+except Exception:
+    pass
 resources = os.path.join(ROOT, "resources")
 if os.path.isdir(resources):
     datas.append((resources, "resources"))

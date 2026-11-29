@@ -42,7 +42,7 @@ Andy Desk 是一个运行在 Windows 桌面的个人事务管理助手：左边�
 | 查网页资料 | “查一下 Python asyncio 的用法，给来源” | `web_fetch` → 白名单只读 + 正文摘录 + `[标题](链接)` |
 | 打开本机应用 | “打开记事本” | `desktop_open` → 固定白名单（记事本/计算器/资源管理器等 9 个） |
 | 看当前窗口 / 截屏 | “我现在开了哪些窗口”“截个图” | `desktop_windows` / `desktop_screenshot`（存 `logs/`） |
-| 点已知控件 | “在记事本里点‘文件’” | `desktop_click`；需装 `uiautomation`，没装会明确说不可用 |
+| 点已知控件 | “在记事本里点‘文件’” | `desktop_click`；打包版已内置 `uiautomation`，源码运行装 requirements 即可 |
 | 读技能包 | “按‘复习冲刺’那个技能帮我排” | `skill_read` → `capabilities/skills/` |
 | 例程预览 | 到点后右下角先出预览，点“收下”才进对话 | `core/routine.py` + 后台 60 秒检查 |
 | 管理能力 | 左侧“能力”页：启用/禁用、读技能、看审计 | `capabilities.scan()` + `audit.recent()` |
@@ -62,14 +62,14 @@ Andy Desk 是一个运行在 Windows 桌面的个人事务管理助手：左边�
 - SQLite：任务、提醒、对话事件、语义事实/版本、知识文档/片段、向量索引
 - Embedding-3（2048 维）：语义检索与向量编解码
 - pypdf / python-docx：知识空间 PDF/DOCX 文本抽取
-- MCP（stdio + JSON-RPC 2.0）：外部工具发现与调用
+- MCP：stdio 子进程 + 远程 Streamable HTTP，JSON-RPC 2.0；工具级 read/confirm/deny
 - Vosk + sounddevice：离线语音输入（中文小模型，16kHz 单声道）
 - edge-tts、pyttsx3、pygame：在线 TTS、离线兜底、音频播放
 - PyYAML：`capabilities/recipes/*.yaml` 配方解析
 - Pillow：桌面截图（`ImageGrab`）
 - PyInstaller：onedir 打包（`packaging/`）
 - numpy、python-dotenv、pytest
-- 可选：`uiautomation`（`desktop_click` 用；不装则明确不可用）
+- 可选：`uiautomation`（`desktop_click` 用；已写进 `requirements.txt` 的 Windows 依赖，打包版自动带上）
 
 ---
 
@@ -139,6 +139,8 @@ notepad mcp_servers.json
 ```
 
 示例里配了一个本地 demo server，提供 `echo` / `now` / `write_note` 三个工具。启动后可以在对话里说“用 demo 回显一下：你好”。要接真实服务，把 `command` 换成对应 MCP server 的启动命令即可，**不用改 Andy 的代码**。
+
+也支持远程 MCP（Streamable HTTP）：配置写 `"transport": "http"` + `"url"`，鉴权用 `headers`（支持 `${环境变量名}` 展开）。单个工具还能单独设 `"tools": {"工具名": "read|confirm|deny"}`，优先级高于 server 级开关。范例见 `mcp_servers.example.json` 的 `remote_example`。
 
 写入型工具默认拒绝；确认安全后，在 `.env` 设 `MCP_ALLOW_WRITE=1`，并在 server 配置里写 `"allow_write": true`，每次执行还会弹确认框。
 
@@ -331,7 +333,7 @@ voice（edge-tts → SAPI 兜底 → pygame 播放）
 
 每轮对话写 `logs/trajectory.jsonl`（输入、事件、工具参数/结果摘要、上下文摘要、耗时），可用 `read_trajectory(turn_id)` 回放。
 
-记忆设计见 `docs/MEMORY_DESIGN.md`；关键取舍与升级条件见 `docs/DECISIONS.md`；**怎么用看 `docs/USER_GUIDE.md`，逐功能规格 + 32 张验收卡见 `docs/SPEC.md`**。
+记忆设计见 `docs/MEMORY_DESIGN.md`；关键取舍与升级条件见 `docs/DECISIONS.md`；**怎么用看 `docs/USER_GUIDE.md`，逐功能规格 + 32 张验收卡见 `docs/SPEC.md`，本次发布实测与边界见 `docs/RELEASE_CHECK.md`**。
 
 ---
 
@@ -432,6 +434,16 @@ pwsh packaging/build.ps1 -Clean       # 先清 build/ dist/
 python scripts/smoke_package.py       # 用临时 ANDY_HOME 跑 --selftest 并核对落盘
 ```
 
+生成安装包（需先装 [Inno Setup 6](https://jrsoftware.org/isinfo.php)）：
+
+```powershell
+pwsh packaging/build.ps1 -Installer
+# 有代码签名证书时（证书指纹来自 Cert:\CurrentUser\My）：
+pwsh packaging/build.ps1 -Installer -CertThumbprint <指纹>
+```
+
+- 安装包脚本 `packaging/andy_installer.iss`：装到 `%LOCALAPPDATA%\Programs\Andy`，不需要管理员权限，桌面/开始菜单快捷方式可选，**卸载不删用户数据**。
+- 签名脚本 `scripts/sign_build.ps1` 需要 Windows SDK 的 `signtool.exe` 与有效代码签名证书；两者当前都不在本机，**安装包与签名尚未实际产出**。
 - 产物 `dist/Andy/Andy.exe`，本次实测 **189.6 MB**、启动自检 **8.3 秒**、17 个模块全 OK、数据库/日志/截图/能力目录都落在 `ANDY_HOME`，没有写回 exe 目录。
 - `packaging/andy.spec` 关键点：conda 的 `Library\bin\*.dll` 必须一起收（少了 `libssl-3-x64.dll`/`libcrypto-3-x64.dll` 会卡在“缺少 DLL”对话框，表现为启动无响应）；`sqlite3.dll` 同理；onedir + `console=False`，日志写 `logs/baymax.log`。
 - 用户数据默认 `%LOCALAPPDATA%\Andy`，可用 `ANDY_HOME` 改；升级只替换程序目录，不动数据库。源码运行时 `USER_DATA_DIR` 仍是仓库根，老路径不变。
@@ -543,9 +555,9 @@ python scripts/smoke_package.py       # 用临时 ANDY_HOME 跑 --selftest 并�
 - [x] Phase 1 五类记忆块、改值历史、记忆面板、知识空间、检索评测、周复盘
 - [x] Phase 2 五级权限闸门、脱敏审计、只读浏览、桌面有限操作、模型层兜底、定时例程
 - [x] Phase 3 路径解耦、能力目录与能力页、首次向导、PyInstaller onedir、打包冒烟
-- [ ] 远程 MCP（HTTP/SSE）与工具级权限配置
-- [ ] 代码签名与自动更新；安装器（当前是可移植 onedir）
-- [ ] 浏览器动态渲染（需要内核级方案，不是正则抓正文）
+- [x] 远程 MCP（Streamable HTTP/SSE）与工具级权限配置
+- [x] 浏览器动态渲染（静态正文过短时回退无头 Edge/Chrome DOM）
+- [ ] 代码签名与自动更新；安装器脚本已写（`packaging/andy_installer.iss`），待装 Inno Setup 与证书后编译
 
 ---
 

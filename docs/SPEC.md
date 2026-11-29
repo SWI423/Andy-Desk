@@ -77,7 +77,7 @@
 
 ### 2.1 主窗口布局
 
-固定三块，左右分栏（`QSplitter`，可拖动，比例约 45:55）：
+固定三块，左右分栏（`QSplitter`，可拖动，比例约 44:56）：
 
 ```
 ┌────────────────────────────────────────────────────────────┐
@@ -104,29 +104,33 @@
 | 1 | 学习 | 任务表：任务 / 截止 / 进度 / 状态 | 新建、开始、完成、编辑、删除；勾选“显示已完成” |
 | 2 | 工作 | 同上，按 `domain=work` 过滤 | 同上 |
 | 3 | 生活 | 同上，按 `domain=life` 过滤 | 同上 |
-| 4 | 提醒 | 提醒表：内容 / 规则 / 下次 | 新建、启用/停用、测试、删除 |
+| 4 | 提醒 | 提醒表：内容 / 规则 / 下次 | 新建、编辑、启用/停用、测试、铃声、删除 |
 | 5 | 记忆 | 记忆表：内容 / 类别 / 来源·置信 / 更新时间 / 状态 | 类别下拉、状态下拉、刷新；编辑、停用/启用、历史、删除 |
 | 6 | 知识 | 文档表：文档 / 空间 / 片段 / 导入时间 | 空间下拉、导入文档；查看片段、删除文档 |
 | 7 | 能力 | 能力表：类型 / 名称 / 说明·版本 / 权限 / 状态 / 错误 | 刷新、启用/禁用、读取技能、打开目录；下方“最近工具审计” |
 
 三张统计卡常驻左侧，含义：
 
-- **今日到期**：`due_at` 落在今天的未完成任务数；
+- **今日到期**：`due_at` 落在今天或已逾期的未完成任务数；
 - **进行中**：`status=doing` 的任务数；
 - **待提醒**：`enabled=1` 的提醒条数。
+
+三张卡都可点击：前两张弹出任务清单（双击或“打开”跳到对应页并选中），待提醒卡直接切到提醒页。
 
 ### 2.3 弹窗清单
 
 | 弹窗 | 触发 | 关键控件 |
 |---|---|---|
-| 新建/编辑任务 | 任务页“新建”/“编辑” | 任务、领域、优先级（高/中/低）、截止（勾选启用）、备注；保存/取消 |
-| 新建提醒 | 提醒页“新建” | 内容、重复（一次性/每天/每周）、时间；保存/取消 |
+| 新建/编辑任务 | 任务页“新建”/“编辑” | 任务、领域、优先级（高/中/低）、截止（日期与时间分开，可键盘改，带浅色日历与快捷按钮）、备注；保存/取消 |
+| 新建/编辑提醒 | 提醒页“新建”/“编辑”/双击行 | 内容、重复（一次性/每天/每周）、日期与时间；保存后重算下次触发 |
+| 提醒铃声 | 提醒页“铃声” | 导入本地 wav/mp3/ogg/m4a、试听、恢复默认、关闭 |
+| 设置 | 顶部“设置” / 首次启动 / `--setup` | 三步：模型（provider/base_url/model/key + 测试连接）→ 数据目录 → 麦克风/扬声器 |
 | 语种与音色 | 输入区“语种/音色” | 回复语种下拉、朗读音色下拉（默认 `follow`）；跨语言组合给提示不拦截 |
 | 编辑记忆 | 记忆页“编辑” | 内容、类别（五类）、置信度；保存/取消 |
 | 记忆历史 | 记忆页“历史” | 改值前后、时间、原因，只读 |
 | 例程预览 | 到点触发 / 能力页手动 | 只读正文；“稍后再看”/“收下” |
 | 首次向导 | 首次启动 / `--setup` | 三步：模型（provider/base_url/model/key + 测试连接）→ 数据目录 → 麦克风/扬声器 |
-| 权限确认 | 模型请求写/执行/联网 | 工具名、权限级别、脱敏参数；“允许/拒绝”默认“拒绝” |
+| 权限确认 | 模型请求写/执行/联网 | 工具名、权限级别、脱敏参数；中文按钮“允许这次 / 不允许”，默认焦点与回车都落在“不允许” |
 
 ### 2.4 交互约定
 
@@ -134,7 +138,9 @@
 - **停止生成**：生成过程中按钮变为可点，点击后停止出字并保留已生成内容，事件流补 `done(cancelled)`。
 - **语音输入**：点“语音输入”开始录音，再点一次结束，识别结果写进输入框但**不自动发送**。
 - **朗读**：勾选后整段回复合成一次再播，不逐句起播。
-- **权限弹窗**：默认焦点在“拒绝”；参数经过脱敏，敏感键显示 `****`。
+- **权限弹窗**：自定义 `QDialog`，默认焦点在“不允许”，回车等同拒绝；参数经过脱敏，敏感键显示 `****`。
+- **权限状态行**：聊天里等待确认时只显示一行浅灰无边框文字（`需要确认：工具名 · 级别`），不再用黄色边框气泡打断阅读。
+- **回复排版**：流式阶段保持纯文本；一轮结束后把常见 Markdown（段落、`**粗体**`、行内代码、代码块、`#` 标题、有序/无序列表）转成富文本，未知语法原样保留，所有内容先做 HTML 转义。
 
 ---
 
@@ -272,9 +278,12 @@
 **FR-33 技能读取** `[UI][对话]`
 `skill_catalog()` 只注入一行式目录（≤12 条、≤900 字）；`read_skill(name)` 读取 `SKILL.md`，做 realpath 校验，拒绝目录穿越。
 
-**FR-34 MCP（stdio）** `[数据]`
+**FR-34 MCP（stdio 与远程 HTTP）** `[数据]`
 配置 `mcp_servers.json`（不入库）；握手 → `tools/list` → 工具名映射为 `mcp__<server>__<tool>`；单 server 坏了只记错误，不影响内置工具。
-边界：只支持 stdio；写入需 `MCP_ALLOW_WRITE=1` + server 级开关 + 逐次确认。
+- `transport: "stdio"`：`command` / `args` / `env` / `cwd`，走本地子进程。
+- `transport: "http"`（或只给 `url` 自动推断）：POST JSON-RPC 到 `url`，支持 `application/json` 与 `text/event-stream` 两种响应、回传 `Mcp-Session-Id`；`headers` 支持 `${ENV_VAR}` 展开。
+- 工具级权限 `tools: {"工具名": "read|confirm|deny"}`，覆盖 server 级开关：`deny` 直接拒绝，`confirm` 逐次弹确认，`read` 视为只读。
+边界：远程 server 必须是 Streamable HTTP；不支持 WebSocket、OAuth 交互式登录（鉴权靠静态头）。
 
 **FR-35 插件不执行代码** `[数据]`
 只校验清单 `api_version==1`；不兼容即禁用并在“错误”列标注；插件当前只是占位，真正扩展走 MCP。
@@ -286,12 +295,12 @@
 | 级别 | 含义 | 默认 | 覆盖工具示例 |
 |---|---|---|---|
 | `read` | 读取 | allow | `task_list` `reminder_list` `overview_today` `skill_read` `routine_list` `routine_run` `weekly_review` `desktop_windows` |
-| `write_local` | 写入本地数据 | confirm | `task_create` `task_update` `task_breakdown` `reminder_create` `memory_save` |
+| `write_local` | 写入本地数据 | confirm | `task_create` `task_update` `task_breakdown` `reminder_create` `reminder_delete` `memory_save` |
 | `execute` | 执行本机操作 | confirm | `desktop_open` `desktop_screenshot` `desktop_click` |
 | `network` | 访问网络 | confirm | `web_fetch` |
 | `account` | 账号/支付 | deny | 目前无工具 |
 
-规则：`PERMISSION_POLICY` 可按级别覆盖；`request()` 只判定不执行；**没有确认回调时返回 `missing` 并拒绝**；`APPROVAL_MODE=ask|auto` 只决定“要不要真人点”，不改变级别。
+规则：`PERMISSION_POLICY` 可按级别覆盖；`TOOL_PERMISSIONS` 可按单个工具再覆盖（`工具名:allow|confirm|deny`，优先级最高）；`request()` 只判定不执行；**没有确认回调时返回 `missing` 并拒绝**；`APPROVAL_MODE=ask|auto` 只决定“要不要真人点”，不改变级别。
 
 **FR-37 脱敏审计** `[数据]`
 `audit_log` 记 13 个字段（见第 5 章）。参数经 `redact()`：`api_key/token/secret/password/authorization/cookie/session/credential` 一律 `****`，单值 ≤120 字、整条 ≤500 字。
@@ -307,6 +316,7 @@
 
 **FR-40 正文抽取** `[对话]`
 去脚本样式、按块换行、压重复行；上限 `BROWSER_MAX_BYTES=3 MB`、送模型 `BROWSER_MAX_CHARS=4000` 字、超时 `BROWSER_TIMEOUT=15` 秒；有查询词时按段落覆盖度挑选并用【】高亮。
+静态正文 <200 字或显式 `dynamic=true` 时，用本机 Edge/Chrome `--headless=new --dump-dom --virtual-time-budget=4000` 渲染后再抽取，返回值带 `rendered` 标记；没有浏览器则保持静态结果并说明。
 
 **FR-41 网页截图** `[数据]`
 调用本机 Edge/Chrome `--headless=new` 截图；找不到浏览器明确报错，正文能力不受影响。每次读取写 `logs/browser.jsonl`。
@@ -321,7 +331,7 @@
 `EnumWindows` 只读标题（可按关键词过滤）；截图存 `logs/desktop_<时间戳>.png`。
 
 **FR-44 控件点击** `[数据]`
-必须同时给“窗口标题 + 控件名”，依赖 `uiautomation`；未安装时返回“不可用”，**不按坐标兜底** ⚠️。
+必须同时给“窗口标题 + 控件名”，依赖 `uiautomation`（已列入 `requirements.txt` 的 Windows 依赖并打进安装包）；未安装时返回“不可用”，**不按坐标兜底** ⚠️。
 
 ### 3.11 语音
 
@@ -359,6 +369,10 @@ Vosk 中文小模型离线识别，16 kHz 单声道，单次上限 `ASR_MAX_SECO
 `packaging/andy.spec` + `build.ps1`；窗口程序（无控制台）；排除 tkinter/matplotlib/pandas/scipy/PyQt5/PySide6；**必须收集 `sys.base_prefix\Library\bin\*.dll`**（conda 环境），否则 `_sqlite3` 导入失败或缺 `libssl/libcrypto` 导致启动无响应。
 实测：189.6 MB，`--selftest` 8.3 秒退出，17 模块 OK。
 
+**FR-53b 安装器与签名** `[数据]`
+`packaging/andy_installer.iss`（Inno Setup 6，装到 `%LOCALAPPDATA%\Programs\Andy`，不需要管理员，卸载不删用户数据）；`build.ps1 -Installer` 在构建后调用 `iscc`，`-CertThumbprint` 在打包前调用 `scripts/sign_build.ps1` 签 exe。
+边界：当前机器没有 Inno Setup、Windows SDK `signtool` 与代码签名证书，**安装包 exe 与签名尚未产出**；脚本可用，装好工具链/证书后一条命令生成。
+
 **FR-54 打包冒烟与静态依赖** `[数据]`
 `scripts/smoke_package.py`：临时 `ANDY_HOME` 启动 exe，核对 DB/日志/截图/能力目录都在临时目录、未写回 exe 目录（10/10）。
 `scripts/check_package_deps.py`：解析 245 个 PE 的导入表，判断每个 DLL 能否由 `_internal`、系统目录或系统 API Set 满足（PASS）。
@@ -376,7 +390,8 @@ Vosk 中文小模型离线识别，16 kHz 单声道，单次上限 `ASR_MAX_SECO
 | `task_update` | write_local | `task_id` title status progress due_at | 改状态/进度/截止 | 目标不存在；进度越界 |
 | `task_breakdown` | write_local | `task_id*` `steps*` | 拆子任务 | 父任务不存在；steps 非数组 |
 | `reminder_create` | write_local | `content*` `rule_type*` `rule_expr*` task_id | 建提醒 | 表达式非法（不落库） |
-| `reminder_list` | read | — | 列提醒与下次时间 | 无 |
+| `reminder_list` | read | include_disabled | 列提醒（默认含停用）、下次时间与启用状态 | 无 |
+| `reminder_delete` | write_local | reminder_id content all | 按 id/内容/全部删除；多条匹配返回候选 | 没给目标；同名多条；目标不存在 |
 | `overview_today` | read | — | 今日概览四项 + 建议 | 无 |
 | `memory_save` | write_local | `predicate*` `object*` domain block replace | 写/改记忆 | object 空；predicate 未知（归 human） |
 | `weekly_review` | read | — | 生成本周复盘 | 无 |
@@ -691,34 +706,31 @@ python -c "import sys;sys.stdout.reconfigure(encoding='utf-8');from core import 
 
 ---
 
-## 10. UI/UX 现状评估与改进建议
+## 10. UI/UX 精修落地记录
 
-你提到“界面简陋”，我先说**现在是什么水平**，再说**具体哪里可以改**，都基于截图和代码，不是泛泛而谈。
+按 `ui-design-showcase.html` 精修稿实现，原则是**只改呈现，不动结构、工具契约与权限行为**。
 
-### 10.1 现状（客观描述）
+### 10.1 已落地
 
-- 视觉是“浅绿卡片 + 表格”的极简风，信息密度高、层级清楚，但**缺少视觉焦点**：三个统计卡、页签、表格标题行字号接近，眼睛没有落点。
-- 表格列宽固定，长文本用省略号截断（截图里“2026-11-30 …”“截止盯防…”“overview_to…”都能看到），**关键信息被截**。
-- 空状态只有表头，没有引导文案（新用户第一次打开会不知道点哪）。
-- 弹窗数量合适，但“权限确认”用的是系统 `QMessageBox`，与整体风格不统一，按钮是英文 `Yes/No`（系统语言导致）。
-- 交互反馈偏弱：保存成功没有 toast，只有列表变化；失败提示是弹窗，打断感强。
+| 区域 | 改动 |
+|---|---|
+| 顶部 | 品牌标识 37px、日期白底 pill；三张统计卡数值 31px/700，“进行中”主色描边 + 浅绿渐变 + “当前焦点”角标；下方一行浅绿提示 |
+| 左栏 | 七个页签加 14px 线性图标，选中态下划线 + 浅绿渐隐；表格行高 38、斑马纹、单行省略 + hover 显示完整文本 |
+| 任务表 | 进度列“细进度条 + 百分比”，状态列彩色胶囊；截止列固定 `MM-DD HH:MM`，完整时间进 ToolTip |
+| 对话区 | 助手气泡左侧 4px 主色条 + “Andy” + `HH:MM · function calling`；用户气泡浅绿右对齐；工具执行中一行工具名 + 三点呼吸 + 3px 进度条 |
+| 空状态 | 任务/提醒/记忆/知识/能力各有图标、灰字说明和主按钮；空对话显示 3 张示例问题卡，点击只填输入框不自动发送 |
+| 输入区 | 语音、朗读、语种/音色、发送全部换成线性图标；录音/播报用状态胶囊表达 |
+| 权限 | 自定义中文对话框“允许这次 / 不允许”，默认焦点与回车均落在“不允许”，参数 `****`，级别色标；MCP 确认同构 |
+| 反馈 | 右下角浅色三态 Toast（成功/失败/信息），2 秒淡出；失败不再弹窗打断 |
+| 能力页 | 说明与版本拆两行；权限用四色标签（读灰 / 写蓝 / 执行橙 / 网络紫） |
 
-### 10.2 建议改法（按性价比排序）
+明确不做：暗色模式。
 
-| 优先级 | 问题 | 改法 | 成本 |
-|---|---|---|---|
-| P0 | 长文本被截断 | 给“任务/文档/工具名”列加 ToolTip 或双击展开；或改为两行自适应 | 低 |
-| P0 | 空状态无引导 | 每个表格空时显示一行灰字 + 一个主按钮（如“还没有任务，点这里新建”） | 低 |
-| P0 | 权限框英文按钮 | 自定义对话框替掉 `QMessageBox`，按钮固定“允许这次 / 不允许”，并把高危级别标红 | 中 |
-| P1 | 视觉无焦点 | 统计卡数字加大到 28–32px、加粗；“进行中”用主色描边，其余灰底 | 低 |
-| P1 | 保存无反馈 | 统一底部 toast（2 秒淡出），成功/失败/信息三色 | 低 |
-| P1 | 表格行高偏紧 | 行高 28→36px，斑马纹降到 3% 透明度 | 低 |
-| P2 | 页签无图标 | 七个页签加线性小图标（学习/工作/生活/提醒/记忆/知识/能力） | 中 |
-| P2 | 对话区偏空 | 空对话时给 3 个示例问题卡片（“今天有什么安排”“帮我记件事”“上周复盘”） | 低 |
-| P2 | 能力页信息挤 | “说明/版本”拆两行；“权限”用彩色小标签（读=灰、写=蓝、执行=橙、网络=紫） | 中 |
-| P3 | 无暗色模式 | 抽 `theme.py` 的色板为两套（浅/深），跟随系统 | 中高 |
+### 10.2 验证方式
 
-这些不改功能，只改呈现；改完我会同步重跑 `scripts/shots_all_ui.py` 刷新桌面截图，保证文档与实际一致。
+- `scripts/shots_all_ui.py` 生成 14 张界面截图（7 页 + 6 个弹窗 + 权限弹窗），逐张目检。
+- `logs/_empty_ui.py` 用临时空库截空状态与 Toast。
+- `logs/_ui_behavior_check.py` 核对三件事：默认拒绝、示例卡只填不发、Toast 类型正确。
 
 ---
 

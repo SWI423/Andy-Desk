@@ -9,25 +9,106 @@
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, QTimer, QSettings
-from PyQt6.QtGui import QColor
+from PyQt6.QtCore import (Qt, QThread, pyqtSignal, QObject, QTimer, QSettings,
+                          QSize, QDate, QTime)
+from PyQt6.QtGui import QColor, QAction
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QTabWidget,
     QTableWidget, QTableWidgetItem, QPushButton, QLineEdit,
-    QLabel, QDialog, QFormLayout, QComboBox, QDateTimeEdit, QTimeEdit,
+    QLabel, QDialog, QFormLayout, QComboBox, QDateTimeEdit, QDateEdit, QTimeEdit,
     QCheckBox, QTextEdit, QMessageBox, QAbstractItemView, QHeaderView,
     QStackedWidget, QApplication, QDialogButtonBox, QFrame, QScrollArea,
-    QSizePolicy, QGraphicsDropShadowEffect, QDoubleSpinBox, QFileDialog,
+    QSizePolicy, QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QDoubleSpinBox, QFileDialog,
+    QProgressBar, QMenu,
     QTextBrowser,
 )
 
 from config import (APP_NAME, CAPABILITIES_DIR, DOMAINS, USER_DATA_DIR,
                     ensure_dirs, paths_report)
 from core import (db, tasks, scheduler, voice, asr, memory, rag, audit,
-                  capabilities, llm, permissions, routine)
+                  capabilities, llm, permissions, routine, reminder_sound)
 from core.agent_runtime import AgentRuntime
+from desktop.ui_widgets import (
+    ActivityLine, ClickableFrame, ElideLabel, EmptyState, IconButton, PermissionDialog,
+    apply_table_style, apply_tooltips, icon_pixmap, make_icon, now_hm, perm_chip,
+    render_markdown_html,
+)
+
+
+def notify(widget: QWidget, text: str, kind: str = "ok", ms: int = 2000):
+    """页面里的小反馈统一走主窗口底部 Toast，不弹打断式对话框。"""
+    win = widget.window()
+    if hasattr(win, "_toast"):
+        win._toast(text, kind, ms)
+
+
+def desc_cell(text: str, version: str = "") -> QWidget:
+    """能力页说明列：第一行说明，第二行小字版本。"""
+    box = QWidget()
+    box.setStyleSheet("background:transparent;")
+    lay = QVBoxLayout(box)
+    lay.setContentsMargins(4, 0, 4, 0)
+    lay.setSpacing(0)
+    main = ElideLabel(str(text), "#233b31", 8.6)
+    lay.addWidget(main)
+    sub = QLabel(f"v{version}" if version else "")
+    sub.setStyleSheet("color:#7c9188; background:transparent; font-size:9.5px;")
+    sub.setFixedHeight(14)
+    sub.setVisible(bool(version))
+    lay.addWidget(sub)
+    return box
+
+
+def chip_cell(text: str) -> QWidget:
+    """权限标签按内容宽度靠左，不把整格染成色块。"""
+    box = QWidget()
+    box.setStyleSheet("background:transparent;")
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(4, 0, 4, 0)
+    lay.setSpacing(0)
+    lay.addWidget(perm_chip(text), 0, Qt.AlignmentFlag.AlignVCenter)
+    lay.addStretch(1)
+    return box
+
+
+def progress_cell(value: int) -> QWidget:
+    """进度列：3px 细条 + 百分比，比纯文字更快扫读。"""
+    box = QWidget()
+    box.setStyleSheet("background:transparent;")
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(4, 0, 4, 0)
+    lay.setSpacing(6)
+    bar = QProgressBar()
+    bar.setObjectName("taskBar")
+    bar.setRange(0, 100)
+    bar.setValue(max(0, min(100, int(value or 0))))
+    bar.setTextVisible(False)
+    bar.setFixedHeight(6)
+    bar.setFixedWidth(46)
+    lay.addWidget(bar, 0, Qt.AlignmentFlag.AlignVCenter)
+    pct = QLabel(f"{int(value or 0)}%")
+    pct.setStyleSheet("color:#4d675a; font-size:11px; background:transparent;")
+    lay.addWidget(pct)
+    lay.addStretch(1)
+    return box
+
+
+def status_chip(text: str, status: str) -> QWidget:
+    box = QWidget()
+    box.setStyleSheet("background:transparent;")
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(4, 0, 4, 0)
+    lay.setSpacing(0)
+    label = QLabel(text)
+    label.setObjectName({"doing": "statusDoing", "done": "statusDone"}.get(
+        status, "statusTodo"))
+    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    label.setFixedHeight(20)
+    lay.addWidget(label, 0, Qt.AlignmentFlag.AlignVCenter)
+    lay.addStretch(1)
+    return box
 
 
 # ============ 后台线程 ============
@@ -112,7 +193,7 @@ class TaskDialog(QDialog):
         super().__init__(parent)
         self.task = task
         self.setWindowTitle("编辑任务" if task else "新建任务")
-        self.setMinimumWidth(420)
+        self.setMinimumWidth(540)
 
         form = QFormLayout(self)
         self.title_edit = QLineEdit(task["title"] if task else "")
@@ -133,24 +214,58 @@ class TaskDialog(QDialog):
         form.addRow("优先级", self.priority_box)
 
         self.due_check = QCheckBox("设置截止时间")
-        self.due_edit = QDateTimeEdit()
-        self.due_edit.setCalendarPopup(True)
-        self.due_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
-        default_due = datetime.now().replace(second=0, microsecond=0)
+        self.due_date = QDateEdit()
+        self.due_date.setCalendarPopup(True)
+        self.due_date.setDisplayFormat("yyyy-MM-dd")
+        self.due_date.setMinimumWidth(142)
+        self.due_time = QTimeEdit()
+        self.due_time.setDisplayFormat("HH:mm")
+        self.due_time.setWrapping(True)
+        self.due_time.setMinimumWidth(84)
+        default_due = (datetime.now() + timedelta(days=1)).replace(
+            hour=20, minute=0, second=0, microsecond=0)
         if task and task["due_at"]:
             try:
                 dt = datetime.strptime(task["due_at"], "%Y-%m-%d %H:%M")
             except ValueError:
                 dt = datetime.strptime(task["due_at"], "%Y-%m-%d")
-            self.due_edit.setDateTime(dt)
             self.due_check.setChecked(True)
         else:
-            self.due_edit.setDateTime(default_due)
+            dt = default_due
+        self.due_date.setDate(QDate(dt.year, dt.month, dt.day))
+        self.due_time.setTime(QTime(dt.hour, dt.minute))
+
+        due_box = QWidget()
+        due_lay = QHBoxLayout(due_box)
+        due_lay.setContentsMargins(0, 0, 0, 0)
+        due_lay.setSpacing(6)
+        due_lay.addWidget(self.due_date)
+        due_lay.addWidget(self.due_time)
+        quick = QHBoxLayout()
+        quick.setSpacing(4)
+        for label, days, hour in (("今天 18:00", 0, 18),
+                                  ("明天 20:00", 1, 20),
+                                  ("明早 08:00", 1, 8)):
+            b = QPushButton(label)
+            b.setObjectName("pill")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(
+                lambda _=False, d=days, h=hour: self._quick_due(d, h))
+            quick.addWidget(b)
+        due_lay.addLayout(quick)
+        due_lay.addStretch(1)
+
         due_row = QHBoxLayout()
         due_row.addWidget(self.due_check)
-        due_row.addWidget(self.due_edit, 1)
+        due_row.addWidget(due_box, 1)
         form.addRow("截止", due_row)
-        self.due_edit.setEnabled(bool(task and task["due_at"]))
+        enabled = bool(task and task["due_at"])
+        self.due_check.setChecked(enabled)
+        self._set_due_enabled(enabled)
+        self.due_check.toggled.connect(self._set_due_enabled)
+        # 直接改日期或时间就视为要设截止，不用先去勾复选框
+        self.due_date.dateChanged.connect(lambda _: self.due_check.setChecked(True))
+        self.due_time.timeChanged.connect(lambda _: self.due_check.setChecked(True))
 
         self.notes_edit = QTextEdit(task["notes"] or "" if task else "")
         self.notes_edit.setFixedHeight(70)
@@ -167,7 +282,16 @@ class TaskDialog(QDialog):
         btns.addWidget(ok)
         form.addRow(btns)
 
-        self.due_check.toggled.connect(self.due_edit.setEnabled)
+    def _quick_due(self, days: int, hour: int):
+        target = datetime.now() + timedelta(days=days)
+        self.due_check.setChecked(True)
+        self.due_date.setDate(QDate(target.year, target.month, target.day))
+        self.due_time.setTime(QTime(hour, 0))
+
+    def _set_due_enabled(self, enabled: bool):
+        # 两个控件始终可编辑；勾选框只决定保存时带不带截止时间
+        self.due_date.setEnabled(True)
+        self.due_time.setEnabled(True)
 
     def _on_ok(self):
         if not self.title_edit.text().strip():
@@ -178,7 +302,8 @@ class TaskDialog(QDialog):
     def values(self) -> dict:
         due = None
         if self.due_check.isChecked():
-            due = self.due_edit.dateTime().toString("yyyy-MM-dd HH:mm")
+            due = (f"{self.due_date.date().toString('yyyy-MM-dd')} "
+                   f"{self.due_time.time().toString('HH:mm')}")
         return {
             "title": self.title_edit.text().strip(),
             "domain": self.domain_box.currentData(),
@@ -191,13 +316,14 @@ class TaskDialog(QDialog):
 # ============ 提醒编辑对话框 ============
 
 class ReminderDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, reminder: dict = None, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("新建提醒")
-        self.setMinimumWidth(420)
+        self.reminder = reminder
+        self.setWindowTitle("编辑提醒" if reminder else "新建提醒")
+        self.setMinimumWidth(500)
         form = QFormLayout(self)
 
-        self.content_edit = QLineEdit()
+        self.content_edit = QLineEdit(reminder["content"] if reminder else "")
         self.content_edit.setPlaceholderText("要提醒什么")
         form.addRow("内容", self.content_edit)
 
@@ -208,30 +334,82 @@ class ReminderDialog(QDialog):
         form.addRow("重复", self.type_box)
 
         self.stack = QStackedWidget()
-        self.once_edit = QDateTimeEdit()
-        self.once_edit.setCalendarPopup(True)
-        self.once_edit.setDisplayFormat("yyyy-MM-dd HH:mm")
-        self.once_edit.setDateTime(datetime.now().replace(second=0, microsecond=0))
-        self.stack.addWidget(self.once_edit)
+
+        once = QWidget()
+        once_lay = QHBoxLayout(once)
+        once_lay.setContentsMargins(0, 0, 0, 0)
+        once_lay.setSpacing(6)
+        self.once_date = QDateEdit()
+        self.once_date.setCalendarPopup(True)
+        self.once_date.setDisplayFormat("yyyy-MM-dd")
+        self.once_date.setMinimumWidth(124)
+        self.once_time = QTimeEdit()
+        self.once_time.setDisplayFormat("HH:mm")
+        self.once_time.setWrapping(True)
+        self.once_time.setMinimumWidth(78)
+        now = datetime.now().replace(second=0, microsecond=0)
+        self.once_date.setDate(QDate(now.year, now.month, now.day))
+        self.once_time.setTime(QTime(now.hour, now.minute))
+        once_lay.addWidget(self.once_date)
+        once_lay.addWidget(self.once_time)
+        once_lay.addStretch(1)
+        self.stack.addWidget(once)
 
         self.daily_edit = QTimeEdit()
         self.daily_edit.setDisplayFormat("HH:mm")
+        self.daily_edit.setWrapping(True)
         self.stack.addWidget(self.daily_edit)
 
         weekly = QWidget()
         wl = QHBoxLayout(weekly)
         wl.setContentsMargins(0, 0, 0, 0)
+        wl.setSpacing(6)
         self.week_box = QComboBox()
         for i, t in enumerate(["周一", "周二", "周三", "周四", "周五", "周六", "周日"], start=1):
             self.week_box.addItem(t, i)
         self.week_time = QTimeEdit()
         self.week_time.setDisplayFormat("HH:mm")
+        self.week_time.setWrapping(True)
         wl.addWidget(self.week_box)
         wl.addWidget(self.week_time, 1)
+        wl.addStretch(1)
         self.stack.addWidget(weekly)
 
         form.addRow("时间", self.stack)
         self.type_box.currentIndexChanged.connect(self.stack.setCurrentIndex)
+
+        if reminder:
+            idx = self.type_box.findData(reminder.get("rule_type"))
+            self.type_box.setCurrentIndex(max(0, idx))
+            self.stack.setCurrentIndex(max(0, idx))
+            expr = (reminder.get("rule_expr") or "").strip()
+            if reminder.get("rule_type") == "once":
+                try:
+                    dt = datetime.strptime(expr, "%Y-%m-%d %H:%M")
+                    self.once_date.setDate(QDate(dt.year, dt.month, dt.day))
+                    self.once_time.setTime(QTime(dt.hour, dt.minute))
+                except ValueError:
+                    pass
+            elif reminder.get("rule_type") == "daily":
+                t = QTime.fromString(expr, "HH:mm")
+                if t.isValid():
+                    self.daily_edit.setTime(t)
+            elif reminder.get("rule_type") == "weekly":
+                parts = expr.split()
+                if parts:
+                    n = scheduler.parse_week(parts[0])
+                    wi = self.week_box.findData(n)
+                    if wi >= 0:
+                        self.week_box.setCurrentIndex(wi)
+                if len(parts) > 1:
+                    t = QTime.fromString(parts[1], "HH:mm")
+                    if t.isValid():
+                        self.week_time.setTime(t)
+
+        note = QLabel("提示音在「提醒」页的「铃声」里选择，支持导入本地 wav / mp3。")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        form.addRow(note)
 
         btns = QHBoxLayout()
         btns.addStretch(1)
@@ -253,12 +431,72 @@ class ReminderDialog(QDialog):
     def values(self) -> dict:
         rt = self.type_box.currentData()
         if rt == "once":
-            expr = self.once_edit.dateTime().toString("yyyy-MM-dd HH:mm")
+            expr = (f"{self.once_date.date().toString('yyyy-MM-dd')} "
+                    f"{self.once_time.time().toString('HH:mm')}")
         elif rt == "daily":
             expr = self.daily_edit.time().toString("HH:mm")
         else:
             expr = f"{self.week_box.currentData()} {self.week_time.time().toString('HH:mm')}"
         return {"content": self.content_edit.text().strip(), "rule_type": rt, "rule_expr": expr}
+
+
+class TaskOverviewDialog(QDialog):
+    """统计卡点开的轻量清单：双击一条跳到对应页并选中。"""
+
+    def __init__(self, title: str, rows: list, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        self.setMinimumSize(700, 380)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(10)
+
+        head = QLabel(title)
+        head.setObjectName("h2")
+        lay.addWidget(head)
+
+        table = QTableWidget(0, 4)
+        table.setHorizontalHeaderLabels(["任务", "领域", "截止", "状态"])
+        table.verticalHeader().setVisible(False)
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        table.setColumnWidth(1, 64)
+        table.setColumnWidth(2, 152)
+        table.setColumnWidth(3, 80)
+        table.setRowCount(len(rows))
+        for i, t in enumerate(rows):
+            item = QTableWidgetItem(t["title"])
+            item.setData(Qt.ItemDataRole.UserRole, t["id"])
+            table.setItem(i, 0, item)
+            table.setItem(i, 1, QTableWidgetItem(DOMAINS.get(t["domain"], t["domain"])))
+            table.setItem(i, 2, QTableWidgetItem(t.get("due_at") or "—"))
+            table.setCellWidget(i, 3, status_chip(t.get("status_text", ""), t.get("status", "")))
+        apply_table_style(table)
+        lay.addWidget(table, 1)
+        self.table = table
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        close = QPushButton("关闭")
+        close.clicked.connect(self.reject)
+        open_btn = QPushButton("打开")
+        open_btn.setObjectName("primary")
+        open_btn.clicked.connect(self.accept)
+        row.addWidget(close)
+        row.addWidget(open_btn)
+        lay.addLayout(row)
+
+        table.doubleClicked.connect(lambda _: self.accept())
+        if rows:
+            table.setCurrentCell(0, 0)
+
+    def selected_id(self):
+        r = self.table.currentRow()
+        if r < 0:
+            return None
+        item = self.table.item(r, 0)
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
 
 
 # ============ 单领域任务页 ============
@@ -282,11 +520,19 @@ class TaskPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(1, 110)
-        self.table.setColumnWidth(2, 56)
-        self.table.setColumnWidth(3, 64)
+        self.table.setColumnWidth(1, 96)
+        self.table.setColumnWidth(2, 88)
+        self.table.setColumnWidth(3, 72)
         self.table.doubleClicked.connect(lambda _: self.edit_task())
-        lay.addWidget(self.table, 1)
+        apply_table_style(self.table)
+
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.table)
+        self.empty = EmptyState(
+            "还没有任务。点下面新建第一件，或直接在右侧对 Andy 说。",
+            "新建任务", self.new_task, icon="book")
+        self.stack.addWidget(self.empty)
+        lay.addWidget(self.stack, 1)
 
         row = QHBoxLayout()
         for text, slot, name in (
@@ -309,6 +555,8 @@ class TaskPage(QWidget):
     def refresh(self):
         show_done = getattr(self, "_show_done", False)
         rows = tasks.list_tasks(domain=self.domain, include_done=show_done)
+        # 先清空再建行：否则 setCellWidget 留下的旧控件会叠在新行上
+        self.table.setRowCount(0)
         self.table.setRowCount(len(rows))
         today = datetime.now().strftime("%Y-%m-%d")
         for i, t in enumerate(rows):
@@ -319,14 +567,20 @@ class TaskPage(QWidget):
             if t["due_at"] and t["due_at"][:10] < today and t["status"] != "done":
                 title_item.setForeground(QColor("#b45309"))
             self.table.setItem(i, 0, title_item)
-            self.table.setItem(i, 1, QTableWidgetItem(t["due_at"] or "—"))
-            self.table.setItem(i, 2, QTableWidgetItem(f"{t['progress']}%"))
-            self.table.setItem(i, 3, QTableWidgetItem(t["status_text"]))
+            due_full = t["due_at"] or "—"
+            due_short = due_full[5:16] if len(due_full) > 10 else due_full
+            due_item = QTableWidgetItem(due_short)
+            due_item.setToolTip(due_full)
+            self.table.setItem(i, 1, due_item)
+            self.table.setCellWidget(i, 2, progress_cell(t["progress"]))
+            self.table.setCellWidget(i, 3, status_chip(t["status_text"], t["status"]))
         total = len(tasks.list_tasks(domain=self.domain, include_done=True))
         done = len([t for t in tasks.list_tasks(domain=self.domain, include_done=True)
                     if t["status"] == "done"])
         open_n = len(tasks.list_tasks(domain=self.domain, include_done=False))
         self.count_label.setText(f"未完成 {open_n} 项 · 累计 {total} 项（完成 {done}）")
+        self.stack.setCurrentWidget(self.empty if not rows else self.table)
+        apply_tooltips(self.table)
 
     def current_id(self):
         r = self.table.currentRow()
@@ -335,13 +589,28 @@ class TaskPage(QWidget):
         item = self.table.item(r, 0)
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
+    def select_task(self, task_id: int) -> bool:
+        for r in range(self.table.rowCount()):
+            item = self.table.item(r, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == task_id:
+                self.table.setCurrentCell(r, 0)
+                self.table.scrollToItem(item)
+                self.table.setFocus()
+                return True
+        return False
+
     # ---- 动作 ----
     def new_task(self):
         dlg = TaskDialog(default_domain=self.domain, parent=self)
         if dlg.exec():
-            tasks.create_task(**dlg.values(), source="manual")
+            v = dlg.values()
+            r = tasks.create_task(**v, source="manual")
             self.refresh()
             self.changed.emit()
+            if r.get("duplicate"):
+                notify(self, f"已有同名任务 · 未重复创建「{v['title']}」", "info")
+            else:
+                notify(self, f"已保存 · 任务「{v['title']}」", "ok")
 
     def edit_task(self):
         tid = self.current_id()
@@ -357,6 +626,7 @@ class TaskPage(QWidget):
                               due_at=v["due_at"], notes=v["notes"], domain=v["domain"])
             self.refresh()
             self.changed.emit()
+            notify(self, f"已保存 · 任务「{v['title']}」", "ok")
 
     def set_status(self, status: str):
         tid = self.current_id()
@@ -366,6 +636,8 @@ class TaskPage(QWidget):
         tasks.update_task(tid, status=status)
         self.refresh()
         self.changed.emit()
+        notify(self, {"doing": "已标记为进行中",
+                      "done": "已标记为已完成"}.get(status, "状态已更新"), "ok")
 
     def delete_task(self):
         tid = self.current_id()
@@ -376,6 +648,7 @@ class TaskPage(QWidget):
             tasks.delete_task(tid)
             self.refresh()
             self.changed.emit()
+            notify(self, f"已删除 · 任务「{t['title']}」", "info")
 
     def toggle_done(self, show: bool):
         self._show_done = show
@@ -393,10 +666,12 @@ class ReminderPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
 
-        self.hint = QLabel("提醒由后台心跳每 30 秒检查一次；程序关着的时候不会响。")
+        self.hint = QLabel("提醒由后台心跳每 30 秒检查一次；程序关着的时候不会响。双击一条提醒可以改内容或时间。")
         self.hint.setObjectName("muted")
         self.hint.setWordWrap(True)
         lay.addWidget(self.hint)
+
+        self.settings = QSettings("AndyDesk", "Andy")
 
         self.list = QTableWidget(0, 3)
         self.list.setHorizontalHeaderLabels(["内容", "规则", "下次"])
@@ -404,15 +679,25 @@ class ReminderPage(QWidget):
         self.list.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.list.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.list.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.list.setColumnWidth(1, 100)
+        self.list.setColumnWidth(1, 160)
         self.list.setColumnWidth(2, 130)
-        lay.addWidget(self.list, 1)
+        self.list.doubleClicked.connect(lambda _: self.edit_reminder())
+        apply_table_style(self.list)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.list)
+        self.empty = EmptyState(
+            "还没有提醒。点下面新建一条，或对 Andy 说「每天 22:30 提醒我打卡」。",
+            "新建提醒", self.new_reminder, icon="bell")
+        self.stack.addWidget(self.empty)
+        lay.addWidget(self.stack, 1)
 
         row = QHBoxLayout()
         for text, slot, name in (
             ("新建", self.new_reminder, "primary"),
+            ("编辑", self.edit_reminder, ""),
             ("启用/停用", self.toggle, ""),
             ("测试", self.test_fire, ""),
+            ("铃声", self._ring_menu, ""),
             ("删除", self.delete, "danger"),
         ):
             b = QPushButton(text)
@@ -420,7 +705,10 @@ class ReminderPage(QWidget):
                 b.setObjectName(name)
             b.clicked.connect(slot)
             row.addWidget(b)
+            if text == "铃声":
+                self.ring_btn = b
         lay.addLayout(row)
+        self._update_ring_tip()
         self.refresh()
 
     def refresh(self):
@@ -435,6 +723,8 @@ class ReminderPage(QWidget):
             rule = r["rule_desc"] + ("" if r["enabled"] else "（停用）")
             self.list.setItem(i, 1, QTableWidgetItem(rule))
             self.list.setItem(i, 2, QTableWidgetItem((r["next_fire_at"] or "—")[:16]))
+        self.stack.setCurrentWidget(self.empty if not rows else self.list)
+        apply_tooltips(self.list)
 
     def current_id(self):
         r = self.list.currentRow()
@@ -443,14 +733,94 @@ class ReminderPage(QWidget):
         item = self.list.item(r, 0)
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
+    def select_reminder(self, reminder_id: int) -> bool:
+        for r in range(self.list.rowCount()):
+            item = self.list.item(r, 0)
+            if item and item.data(Qt.ItemDataRole.UserRole) == reminder_id:
+                self.list.setCurrentCell(r, 0)
+                self.list.scrollToItem(item)
+                self.list.setFocus()
+                return True
+        return False
+
     def new_reminder(self):
         dlg = ReminderDialog(parent=self)
         if dlg.exec():
             r = scheduler.create_reminder(**dlg.values())
             if not r.get("ok"):
-                QMessageBox.warning(self, "提醒没有建成", r.get("error", "未知错误"))
+                notify(self, f"提醒没有建成 · {r.get('error', '未知错误')}", "err")
+            else:
+                notify(self, "已保存 · 提醒已加入列表", "ok")
             self.refresh()
             self.changed.emit()
+
+    def edit_reminder(self):
+        rid = self.current_id()
+        if not rid:
+            return
+        row = db.query_one("SELECT * FROM reminders WHERE id=?", (rid,))
+        if not row:
+            return
+        dlg = ReminderDialog(reminder=row, parent=self)
+        if dlg.exec():
+            v = dlg.values()
+            res = scheduler.update_reminder(rid, **v)
+            if not res.get("ok"):
+                notify(self, f"没有保存 · {res.get('error', '未知错误')}", "err")
+            else:
+                notify(self, f"已保存 · 下次 {res.get('next_fire_at', '')}", "ok")
+            self.refresh()
+            self.changed.emit()
+
+    def _ring_setting(self) -> str:
+        return str(self.settings.value("reminder_sound", "", type=str) or "")
+
+    def _update_ring_tip(self):
+        if hasattr(self, "ring_btn"):
+            self.ring_btn.setToolTip(f"当前提示音：{reminder_sound.label(self._ring_setting())}")
+
+    def _ring_menu(self, *_):
+        menu = QMenu(self)
+        choose = QAction("选择本地铃声…", self)
+        choose.triggered.connect(self._choose_ring)
+        menu.addAction(choose)
+        play = QAction("试听当前铃声", self)
+        play.triggered.connect(lambda: reminder_sound.play(self._ring_setting()))
+        menu.addAction(play)
+        default = QAction("恢复默认铃声", self)
+        default.triggered.connect(self._default_ring)
+        menu.addAction(default)
+        off = QAction("关闭提示音", self)
+        off.triggered.connect(self._off_ring)
+        menu.addAction(off)
+        menu.exec(self.ring_btn.mapToGlobal(self.ring_btn.rect().bottomLeft()))
+
+    def _choose_ring(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择提醒铃声", "",
+            "音频文件 (*.wav *.mp3 *.ogg *.m4a)")
+        if not path:
+            return
+        try:
+            dst = reminder_sound.import_file(path)
+        except Exception as e:
+            notify(self, f"导入失败 · {e}", "err")
+            return
+        self.settings.setValue("reminder_sound", dst)
+        self._update_ring_tip()
+        reminder_sound.play(dst)
+        notify(self, f"铃声已换成「{os.path.basename(dst)}」", "ok")
+
+    def _default_ring(self):
+        self.settings.setValue("reminder_sound", "")
+        self._update_ring_tip()
+        reminder_sound.play("")
+        notify(self, "已恢复默认铃声", "ok")
+
+    def _off_ring(self):
+        self.settings.setValue("reminder_sound", "off")
+        self._update_ring_tip()
+        notify(self, "已关闭提醒提示音", "info")
 
     def toggle(self):
         rid = self.current_id()
@@ -462,7 +832,10 @@ class ReminderPage(QWidget):
             return
         res = scheduler.set_enabled(rid, not bool(r["enabled"]))
         if not res.get("ok"):
-            QMessageBox.warning(self, "操作失败", res.get("error", ""))
+            notify(self, f"操作失败 · {res.get('error', '')}", "err")
+        else:
+            notify(self, "已停用 · 不再触发" if r["enabled"] else "已启用 · 会继续提醒",
+                   "info")
         self.refresh()
         self.changed.emit()
 
@@ -479,6 +852,7 @@ class ReminderPage(QWidget):
             scheduler.delete_reminder(rid)
             self.refresh()
             self.changed.emit()
+            notify(self, "已删除 · 提醒", "info")
 
 
 # ============ 音色选择 ============
@@ -548,20 +922,28 @@ class VoiceDialog(QDialog):
 class MessageBubble(QFrame):
     """一条左右分列的气泡；Andy 在左，用户和通知靠右/居中。"""
 
-    def __init__(self, role: str, text: str = "", parent=None):
+    clicked = pyqtSignal(int)
+
+    def __init__(self, role: str, text: str = "", parent=None, reminder_id: int = 0):
         super().__init__(parent)
         self.role = role
+        self.reminder_id = int(reminder_id or 0)
+        self.raw_text = text or ""
         self._thinking = role == "assistant" and not text
         self.setObjectName({
             "user": "userBubble",
             "assistant": "assistantBubble",
             "notice": "noticeBubble",
+            "meta": "metaText",
         }.get(role, "assistantBubble"))
         self.setSizePolicy(QSizePolicy.Policy.Preferred,
                            QSizePolicy.Policy.Minimum)
+        if self.reminder_id:
+            self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setToolTip("点击编辑这条提醒")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setContentsMargins(*(2, 2, 2, 2) if role == "meta" else (14, 10, 14, 10))
         lay.setSpacing(3)
 
         if role == "assistant":
@@ -570,25 +952,55 @@ class MessageBubble(QFrame):
             lay.addWidget(name)
 
         self.body = QLabel(text or ("正在思考…" if self._thinking else ""))
-        self.body.setWordWrap(True)
+        self.body.setWordWrap(role != "meta")
         self.body.setTextFormat(Qt.TextFormat.PlainText)
         self.body.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.body.setStyleSheet(
-            "color:#8aa397; background:transparent;" if self._thinking
-            else ("color:#8a5a12; background:transparent;" if role == "notice"
-                  else "color:#233b31; background:transparent;"))
+        if self._thinking:
+            color = "color:#8aa397;"
+        elif role == "meta":
+            color = "color:#879b90; font-size:11.5px;"
+        elif role == "notice":
+            color = "color:#8a5a12;"
+        else:
+            color = "color:#233b31; font-size:13.5px; line-height:155%;"
+        self.body.setStyleSheet(f"{color} background:transparent;")
         lay.addWidget(self.body)
+
+        self.meta = None
+        if role == "assistant":
+            self.meta = QLabel("")
+            self.meta.setObjectName("bubbleMeta")
+            self.meta.hide()
+            lay.addWidget(self.meta)
 
     def append_text(self, text: str):
         if not text:
             return
         if self._thinking:
             self._thinking = False
-            self.body.setStyleSheet("color:#233b31; background:transparent;")
+            self.body.setStyleSheet(
+                "color:#233b31; background:transparent; font-size:13.5px; line-height:155%;")
             self.body.setText(text)
+            self.raw_text = text
         else:
             self.body.setText(self.body.text() + text)
+            self.raw_text += text
+        if self.meta is not None and not self.meta.isVisible():
+            self.meta.setText(f"{now_hm()} · function calling")
+            self.meta.show()
+
+    def finish(self):
+        """流结束后把 Markdown 排成富文本；流式阶段保持纯文本，避免反复重排。"""
+        if self.role == "assistant" and self.raw_text.strip():
+            self.body.setTextFormat(Qt.TextFormat.RichText)
+            self.body.setText(render_markdown_html(self.raw_text))
+
+    def mouseReleaseEvent(self, event):
+        if (self.reminder_id and event.button() == Qt.MouseButton.LeftButton
+                and self.rect().contains(event.position().toPoint())):
+            self.clicked.emit(self.reminder_id)
+        super().mouseReleaseEvent(event)
 
     def thinking(self) -> bool:
         return self._thinking
@@ -596,6 +1008,9 @@ class MessageBubble(QFrame):
 
 class ChatView(QScrollArea):
     """聊天区：不用 QTextBrowser 拼 HTML，改成可左右分列的气泡。"""
+
+    suggest = pyqtSignal(str)
+    reminder_clicked = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -617,6 +1032,30 @@ class ChatView(QScrollArea):
         self._bubbles = []
         self._current = None
         self._current_row = None
+        self.samples = self._build_samples()
+        self.vbox.addWidget(self.samples)
+
+    def _build_samples(self) -> QWidget:
+        """空对话时的 3 张示例问题卡；点击只填入输入框，不自动发送。"""
+        box = QFrame()
+        box.setObjectName("sampleBox")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(8)
+        tip = QLabel("和 Andy 聊聊，试试这样问：")
+        tip.setObjectName("muted")
+        tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(tip)
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        for text in ("今天有什么安排", "帮我记件事", "上周复盘"):
+            b = QPushButton(text)
+            b.setObjectName("pill")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, t=text: self.suggest.emit(t))
+            row.addWidget(b, 1)
+        lay.addLayout(row)
+        return box
 
     def _max_width(self, role: str) -> int:
         base = max(280, self.viewport().width())
@@ -633,16 +1072,20 @@ class ChatView(QScrollArea):
         elif bubble.role == "notice":
             # 提醒文字通常一行放得下，避免被挤成两行
             bubble.setMinimumWidth(min(maxw, 220))
+        elif bubble.role == "meta":
+            bubble.setMaximumWidth(maxw)
 
-    def _add(self, role: str, text: str = "") -> MessageBubble:
-        bubble = MessageBubble(role, text, self.container)
+    def _add(self, role: str, text: str = "", reminder_id: int = 0) -> MessageBubble:
+        bubble = MessageBubble(role, text, self.container, reminder_id=reminder_id)
+        if role == "user":
+            self.samples.hide()
         self._apply_width(bubble)
         row = QHBoxLayout()
         row.setSpacing(0)
         if role == "user":
             row.addStretch(1)
             row.addWidget(bubble)
-        elif role == "notice":
+        elif role in ("notice", "meta"):
             row.addStretch(1)
             row.addWidget(bubble)
             row.addStretch(1)
@@ -651,6 +1094,8 @@ class ChatView(QScrollArea):
             row.addStretch(1)
         self.vbox.addLayout(row)
         self._bubbles.append(bubble)
+        if reminder_id:
+            bubble.clicked.connect(self.reminder_clicked.emit)
         self._scroll_bottom()
         return bubble
 
@@ -675,15 +1120,18 @@ class ChatView(QScrollArea):
         self.begin_assistant()
         self.append_assistant(text)
 
-    def add_notice(self, text: str):
-        self._add("notice", text)
+    def add_notice(self, text: str, reminder_id: int = 0):
+        return self._add("notice", text, reminder_id=reminder_id)
+
+    def add_meta(self, text: str):
+        return self._add("meta", text)
 
     def plain_text(self) -> str:
         """给冒烟测试/日志用的纯文本快照，不是界面渲染路径。"""
         lines = []
         for bubble in list(self._bubbles):
             try:
-                text = bubble.body.text().strip()
+                text = (bubble.raw_text or "").strip()
             except RuntimeError:
                 continue
             if text:
@@ -695,8 +1143,11 @@ class ChatView(QScrollArea):
             return
         if self._current.thinking():
             self._remove_current()
+        else:
+            self._current.finish()
         self._current = None
         self._current_row = None
+        self._scroll_bottom()
 
     def _remove_current(self):
         if self._current_row is not None:
@@ -772,6 +1223,7 @@ class MemoryDialog(QDialog):
 
 class MemoryPage(QWidget):
     changed = pyqtSignal()
+    ask_chat = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -809,12 +1261,19 @@ class MemoryPage(QWidget):
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(1, 64)
+        self.table.setColumnWidth(1, 72)
         self.table.setColumnWidth(2, 112)
-        self.table.setColumnWidth(3, 88)
+        self.table.setColumnWidth(3, 100)
         self.table.setColumnWidth(4, 72)
         self.table.doubleClicked.connect(lambda _: self.edit_memory())
-        lay.addWidget(self.table, 1)
+        apply_table_style(self.table)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.table)
+        self.empty = EmptyState(
+            "这里还没有记忆。跟 Andy 多聊几句，它会自动记下你的偏好与项目进展。",
+            "去对话", lambda: self.ask_chat.emit(""), icon="memory")
+        self.stack.addWidget(self.empty)
+        lay.addWidget(self.stack, 1)
 
         row = QHBoxLayout()
         for text, slot, name in (
@@ -860,6 +1319,8 @@ class MemoryPage(QWidget):
         superseded = sum(v["superseded"] for v in stats.values())
         self.count_label.setText(
             f"有效 {active} 条 · 停用 {disabled} 条 · 历史替代 {superseded} 条")
+        self.stack.setCurrentWidget(self.empty if not rows else self.table)
+        apply_tooltips(self.table)
 
     def current_id(self):
         r = self.table.currentRow()
@@ -881,10 +1342,11 @@ class MemoryPage(QWidget):
             values = dlg.values()
             r = memory.update_memory(fid, **values)
             if not r.get("ok"):
-                QMessageBox.warning(self, "没改成", r.get("error") or "未知错误")
+                notify(self, f"没改成 · {r.get('error') or '未知错误'}", "err")
                 return
             self.refresh()
             self.changed.emit()
+            notify(self, "已保存 · 记忆已更新", "ok")
 
     def toggle_status(self):
         fid = self.current_id()
@@ -901,6 +1363,8 @@ class MemoryPage(QWidget):
         memory.set_memory_status(fid, target)
         self.refresh()
         self.changed.emit()
+        notify(self, "已停用 · 不再参与上下文" if target == "disabled"
+               else "已启用 · 重新参与上下文", "info")
 
     def show_history(self):
         fid = self.current_id()
@@ -928,6 +1392,7 @@ class MemoryPage(QWidget):
             memory.delete_memory(fid)
             self.refresh()
             self.changed.emit()
+            notify(self, "已删除 · 记忆", "info")
 
 
 # ============ 知识空间 ============
@@ -969,7 +1434,14 @@ class KnowledgePage(QWidget):
         self.table.setColumnWidth(2, 52)
         self.table.setColumnWidth(3, 112)
         self.table.doubleClicked.connect(lambda _: self.show_doc())
-        lay.addWidget(self.table, 1)
+        apply_table_style(self.table)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.table)
+        self.empty = EmptyState(
+            "这个空间还没有文档。选好空间后导入 PDF / DOCX / MD / TXT。",
+            "导入文档", self.import_docs, icon="knowledge")
+        self.stack.addWidget(self.empty)
+        lay.addWidget(self.stack, 1)
 
         buttons = QHBoxLayout()
         view_btn = QPushButton("查看片段")
@@ -1005,6 +1477,8 @@ class KnowledgePage(QWidget):
         spaces = " · ".join(f"{k} {v}" for k, v in stats["spaces"].items())
         self.count_label.setText(
             f"共 {stats['docs']} 份文档 / {stats['chunks']} 个片段　{spaces}")
+        self.stack.setCurrentWidget(self.empty if not rows else self.table)
+        apply_tooltips(self.table)
 
     def current_id(self):
         r = self.table.currentRow()
@@ -1031,10 +1505,12 @@ class KnowledgePage(QWidget):
                 skipped += 1
         self.refresh()
         self.changed.emit()
-        msg = f"导入完成：新增/更新 {added} 份，跳过重复 {skipped} 份"
+        msg = f"新增/更新 {added} 份 · 跳过重复 {skipped} 份"
         if errors:
-            msg += "\n\n" + "\n".join(errors[:5])
-        QMessageBox.information(self, "知识空间", msg)
+            notify(self, f"导入有 {len(errors)} 个失败", "err", 4000)
+            QMessageBox.warning(self, "知识空间", msg + "\n\n" + "\n".join(errors[:5]))
+        else:
+            notify(self, msg, "ok")
 
     def show_doc(self):
         did = self.current_id()
@@ -1053,6 +1529,7 @@ class KnowledgePage(QWidget):
             rag.delete_doc(did)
             self.refresh()
             self.changed.emit()
+            notify(self, "已删除 · 文档及其片段", "info")
 
 
 # ============ 例程预览 ============
@@ -1140,8 +1617,19 @@ class CapabilityPage(QWidget):
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
-        lay.addWidget(self.table, 3)
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        apply_table_style(self.table)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.table)
+        self.empty = EmptyState(
+            "还没有可用的能力项。点「刷新」重扫，或把技能包放进 capabilities 目录。",
+            "刷新", self.refresh, icon="star")
+        self.stack.addWidget(self.empty)
+        lay.addWidget(self.stack, 3)
 
         audit_head = QHBoxLayout()
         audit_title = QLabel("最近工具审计")
@@ -1158,6 +1646,7 @@ class CapabilityPage(QWidget):
         self.audit_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.audit_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.audit_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        apply_table_style(self.audit_table)
         lay.addWidget(self.audit_table, 2)
         self.refresh()
 
@@ -1185,18 +1674,24 @@ class CapabilityPage(QWidget):
                 sched = item["schedule"]
                 desc = f"{desc}（{sched.get('type')} {sched.get('at') or sched.get('every_minutes') or ''}）"
             cells = [self.TYPE_LABELS.get(kind, kind), item.get("name", ""),
-                     str(desc)[:60], perm, status_text, str(item.get("error") or "")[:60]]
-            for col, text in enumerate(cells):
+                     status_text, str(item.get("error") or "")[:60]]
+            for col, text in zip((0, 1, 4, 5), cells):
                 cell = QTableWidgetItem(text)
                 if col == 4:
                     cell.setForeground(QColor("#1f7a55") if item.get("enabled")
                                        else QColor("#a35b00"))
                 self.table.setItem(row, col, cell)
+            self.table.setCellWidget(row, 2, desc_cell(
+                desc, item.get("version") or item.get("api_version") or ""))
+            self.table.setCellWidget(row, 3, chip_cell(perm))
         counts = data.get("counts", {})
         self.mode_label.setText(
             f"MCP {counts.get('mcp', 0)} · 技能 {counts.get('skill', 0)} · "
             f"配方 {counts.get('recipe', 0)} · 插件 {counts.get('plugin', 0)}")
+        self.stack.setCurrentWidget(self.empty if not self._items else self.table)
+        apply_tooltips(self.table)
         self._refresh_audit()
+        apply_tooltips(self.audit_table)
 
     def _refresh_audit(self):
         stats = audit.stats()
@@ -1238,6 +1733,7 @@ class CapabilityPage(QWidget):
         target = not bool(item.get("enabled"))
         capabilities.set_enabled(kind, name, target)
         self.refresh()
+        notify(self, f"{'已启用' if target else '已停用'} · {name}", "info")
 
     def view_skill(self):
         item = self._current()
@@ -1366,19 +1862,36 @@ class BaymaxWindow(QMainWindow):
         card.setGraphicsEffect(shadow)
         return card
 
-    def _stat_card(self, caption: str):
-        card = QFrame()
-        card.setObjectName("stat")
-        card.setMinimumHeight(68)
+    def _stat_card(self, caption: str, focus: bool = False):
+        card = ClickableFrame()
+        card.setObjectName("statFocus" if focus else "stat")
+        card.setMinimumHeight(84)
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(12, 8, 12, 8)
-        lay.setSpacing(1)
-        value = QLabel("0")
-        value.setObjectName("statValue")
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(2)
+
+        top = QHBoxLayout()
+        top.setSpacing(4)
         cap = QLabel(caption)
         cap.setObjectName("statCaption")
-        lay.addWidget(value)
-        lay.addWidget(cap)
+        top.addWidget(cap)
+        top.addStretch(1)
+        if focus:
+            tag = QLabel("当前焦点")
+            tag.setObjectName("statFocusTag")
+            top.addWidget(tag)
+        lay.addLayout(top)
+
+        row = QHBoxLayout()
+        row.setSpacing(3)
+        value = QLabel("0")
+        value.setObjectName("statValue")
+        unit = QLabel("项")
+        unit.setObjectName("statUnit")
+        row.addWidget(value)
+        row.addWidget(unit, 0, Qt.AlignmentFlag.AlignBottom)
+        row.addStretch(1)
+        lay.addLayout(row)
         return card, value
 
     def _build_ui(self):
@@ -1393,7 +1906,7 @@ class BaymaxWindow(QMainWindow):
         header.setSpacing(10)
         logo = QLabel("A")
         logo.setObjectName("logo")
-        logo.setFixedSize(36, 36)
+        logo.setFixedSize(37, 37)
         logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         header.addWidget(logo)
 
@@ -1407,8 +1920,15 @@ class BaymaxWindow(QMainWindow):
         brand.addWidget(subtitle)
         header.addLayout(brand)
         header.addStretch(1)
+        settings_btn = QPushButton("设置")
+        settings_btn.setObjectName("ghost")
+        settings_btn.setToolTip("模型、API Key、数据目录与语音设置")
+        settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        settings_btn.clicked.connect(self._open_settings)
+        header.addWidget(settings_btn)
         self.date_label = QLabel("")
-        self.date_label.setObjectName("muted")
+        self.date_label.setObjectName("datePill")
+        self.date_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         header.addWidget(self.date_label)
         root.addLayout(header)
 
@@ -1436,19 +1956,26 @@ class BaymaxWindow(QMainWindow):
         stats = QHBoxLayout()
         stats.setSpacing(8)
         due_card, self.stat_due = self._stat_card("今日到期")
-        doing_card, self.stat_doing = self._stat_card("进行中")
+        doing_card, self.stat_doing = self._stat_card("进行中", focus=True)
         reminder_card, self.stat_reminders = self._stat_card("待提醒")
+        due_card.setToolTip("查看今天到期和已逾期的任务")
+        doing_card.setToolTip("查看所有进行中的任务")
+        reminder_card.setToolTip("打开提醒页")
+        due_card.clicked.connect(self._show_due_tasks)
+        doing_card.clicked.connect(self._show_doing_tasks)
+        reminder_card.clicked.connect(self._show_reminders)
         stats.addWidget(due_card, 1)
         stats.addWidget(doing_card, 1)
         stats.addWidget(reminder_card, 1)
         lv.addLayout(stats)
 
         self.status_label = QLabel("")
-        self.status_label.setObjectName("muted")
+        self.status_label.setObjectName("hintline")
         self.status_label.setWordWrap(True)
         lv.addWidget(self.status_label)
 
         self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(False)
         self.pages = {}
         for key, name_text in DOMAINS.items():
             page = TaskPage(key)
@@ -1462,6 +1989,7 @@ class BaymaxWindow(QMainWindow):
 
         self.memory_page = MemoryPage()
         self.memory_page.changed.connect(self._refresh_all)
+        self.memory_page.ask_chat.connect(lambda _: self._focus_chat())
         self.tabs.addTab(self.memory_page, "记忆")
 
         self.knowledge_page = KnowledgePage()
@@ -1470,6 +1998,14 @@ class BaymaxWindow(QMainWindow):
 
         self.capability_page = CapabilityPage()
         self.tabs.addTab(self.capability_page, "能力")
+
+        tab_icons = {"学习": "book", "工作": "work", "生活": "life", "提醒": "bell",
+                     "记忆": "memory", "知识": "knowledge", "能力": "star"}
+        self.tabs.setIconSize(QSize(14, 14))
+        for i in range(self.tabs.count()):
+            kind = tab_icons.get(self.tabs.tabText(i))
+            if kind:
+                self.tabs.setTabIcon(i, make_icon(kind, "#6b8a7c", 14))
 
         lv.addWidget(self.tabs, 1)
 
@@ -1503,12 +2039,12 @@ class BaymaxWindow(QMainWindow):
         rv.addLayout(chat_head)
 
         self.chat = ChatView()
+        self.chat.suggest.connect(self._fill_input)
+        self.chat.reminder_clicked.connect(self._edit_reminder_by_id)
         rv.addWidget(self.chat, 1)
 
         # 工具进度条：正在查任务 / 正在写入 / 等待确认
-        self.activity = QLabel("")
-        self.activity.setObjectName("activity")
-        self.activity.hide()
+        self.activity = ActivityLine()
         rv.addWidget(self.activity)
 
         quick = QHBoxLayout()
@@ -1533,26 +2069,23 @@ class BaymaxWindow(QMainWindow):
         self.input.setPlaceholderText("说说要做的事，例如：明早八点提醒我")
         self.input.setMinimumHeight(38)
         self.input.returnPressed.connect(self.send)
-        self.asr_btn = QPushButton("语音输入")
-        self.asr_btn.setObjectName("ghost")
-        self.asr_btn.setToolTip("点击开始说话，再点一次停止；识别结果会填入输入框，按回车发送")
+        self.asr_btn = IconButton(
+            "mic", "语音输入：点一下开始，再点一下停止；识别结果填入输入框，按回车发送",
+            checkable=True)
         self.asr_btn.clicked.connect(self._toggle_asr)
-        self.voice_check = QCheckBox("朗读")
-        self.voice_check.setToolTip("打开后 Andy 会把整段回复读出来")
+        self.voice_check = IconButton(
+            "speaker", "朗读 Andy 的回复", checkable=True)
         self.voice_check.setChecked(voice.speaker.enabled)
+        self.voice_check.set_icon_color("#2f7d62" if voice.speaker.enabled else "#4d675a")
         self.voice_check.toggled.connect(self._toggle_voice)
-        self.voice_btn = QPushButton("语种/音色")
-        self.voice_btn.setObjectName("ghost")
-        self.voice_btn.setToolTip(voice.summary_label())
+        self.voice_btn = IconButton("globe", voice.summary_label())
         self.voice_btn.clicked.connect(self._choose_voice)
         self.send_btn = QPushButton("发送")
         self.send_btn.setObjectName("primary")
         self.send_btn.setFixedWidth(62)
         self.send_btn.clicked.connect(self.send)
-        self.stop_btn = QPushButton("停止")
-        self.stop_btn.setObjectName("ghost")
-        self.stop_btn.setFixedWidth(46)
-        self.stop_btn.setToolTip("中止本轮生成，已经出来的文字会保留")
+        self.stop_btn = IconButton("stop", "中止本轮生成，已经出来的文字会保留",
+                                   color="#b3261e")
         self.stop_btn.clicked.connect(self._stop_generation)
         self.stop_btn.hide()
         input_row.addWidget(self.input, 1)
@@ -1569,23 +2102,58 @@ class BaymaxWindow(QMainWindow):
         rv.addWidget(hint)
         body.addWidget(right)
 
-        body.setSizes([420, 640])
+        body.setSizes([450, 574])
         root.addWidget(body, 1)
         self.setCentralWidget(central)
 
-        # 浮动提示条（提醒弹出）
+        # 浮动提示条：浅色三态 Toast，底部居中，2 秒淡出
         self.toast = QLabel("", self)
         self.toast.setObjectName("toast")
+        self.toast.setProperty("kind", "info")
         self.toast.setWordWrap(True)
+        self.toast.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.toast.hide()
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
-        self._toast_timer.timeout.connect(self.toast.hide)
+        self._toast_timer.timeout.connect(self._hide_toast)
+        self._toast_fx = QGraphicsOpacityEffect(self.toast)
+        self._toast_fx.setOpacity(1.0)
+        self.toast.setGraphicsEffect(self._toast_fx)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        # 放在顶部品牌栏的空白区，避免盖住对话和输入框
-        self.toast.setGeometry(max(220, (self.width() - 320) // 2), 10, 320, 52)
+        self.toast.setGeometry(max(20, self.width() - 400),
+                               max(20, self.height() - 146), 380, 44)
+
+    # ---- Toast ----
+    def _toast(self, text: str, kind: str = "ok", ms: int = 2000):
+        """浅色三态提示：成功/失败/信息；失败也不再用弹窗打断。"""
+        self.toast.setProperty("kind", kind)
+        self.toast.setText(text)
+        self.toast.style().unpolish(self.toast)
+        self.toast.style().polish(self.toast)
+        self.toast.adjustSize()
+        w = min(460, max(240, self.toast.sizeHint().width() + 28))
+        self.toast.setGeometry(max(20, self.width() - w - 20),
+                               max(20, self.height() - 146), w, 44)
+        self._toast_fx.setOpacity(1.0)
+        self.toast.show()
+        self.toast.raise_()
+        self._toast_timer.start(ms)
+
+    def _hide_toast(self):
+        self._fade_toast()
+
+    def _fade_toast(self, step: int = 0):
+        if not self.toast.isVisible():
+            return
+        opacity = max(0.0, 1.0 - step * 0.2)
+        self._toast_fx.setOpacity(opacity)
+        if opacity <= 0:
+            self.toast.hide()
+            self._toast_fx.setOpacity(1.0)
+            return
+        QTimer.singleShot(40, lambda: self._fade_toast(step + 1))
 
     # ---- 数据刷新 ----
     def _refresh_all(self):
@@ -1620,6 +2188,52 @@ class BaymaxWindow(QMainWindow):
         else:
             self.status_label.setText(
                 "今天没有压着的事，点“＋ 新建任务”记一笔。")
+
+    # ---- 统计卡联动 ----
+    def _show_due_tasks(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        rows = [t for t in tasks.list_tasks(include_done=False, limit=200)
+                if t.get("due_at") and t["due_at"][:10] <= today]
+        rows.sort(key=lambda t: t.get("due_at") or "")
+        if not rows:
+            self._toast("今天没有到期或逾期的任务", "info")
+            return
+        dlg = TaskOverviewDialog(f"今日到期 / 逾期 · {len(rows)} 项", rows, self)
+        if dlg.exec():
+            self._open_task(dlg.selected_id())
+
+    def _show_doing_tasks(self):
+        rows = [t for t in tasks.list_tasks(include_done=False, limit=200)
+                if t.get("status") == "doing"]
+        if not rows:
+            self._toast("现在没有进行中的任务", "info")
+            return
+        dlg = TaskOverviewDialog(f"进行中 · {len(rows)} 项", rows, self)
+        if dlg.exec():
+            self._open_task(dlg.selected_id())
+
+    def _show_reminders(self):
+        self.tabs.setCurrentWidget(self.reminder_page)
+        self.reminder_page.list.setFocus()
+
+    def _open_task(self, task_id):
+        if not task_id:
+            return
+        task = tasks.get_task(task_id)
+        if not task:
+            return
+        page = self.pages.get(task.get("domain")) or self.pages.get("life")
+        if not page:
+            return
+        self.tabs.setCurrentWidget(page)
+        page.refresh()
+        page.select_task(task_id)
+
+    def _open_settings(self):
+        from desktop.wizard import SetupWizard
+        dlg = SetupWizard(self)
+        if dlg.exec():
+            self._toast("配置已保存 · 若改了模型或 Key，重启 Andy 后完全生效", "ok", 4000)
 
     # ---- 对话 ----
     def _greet(self):
@@ -1662,6 +2276,14 @@ class BaymaxWindow(QMainWindow):
             self.input.setText(payload)
             self.send()
 
+    def _fill_input(self, text: str):
+        """示例问题卡只填入输入框，不自动发送。"""
+        self.input.setText(text)
+        self.input.setFocus()
+
+    def _focus_chat(self):
+        self.input.setFocus()
+
     def send(self):
         text = self.input.text().strip()
         if not text:
@@ -1672,8 +2294,7 @@ class BaymaxWindow(QMainWindow):
             # 发送时只停录音，丢弃这次 ASR 的迟到结果，避免把文字又写回输入框
             self._asr_ignore_result = True
             self._asr_worker.stop()
-            self.asr_btn.setText("结束中…")
-            self.asr_btn.setEnabled(False)
+            self._set_asr_state("结束中…", enabled=False)
         if voice.speaker.enabled:
             voice.speaker.stop()
         self._streamed_chars = 0
@@ -1701,11 +2322,7 @@ class BaymaxWindow(QMainWindow):
             voice.speaker.stop()
 
     def _set_activity(self, text: str):
-        if not text:
-            self.activity.hide()
-            return
-        self.activity.setText(text)
-        self.activity.show()
+        self.activity.set_text(text)
 
     @staticmethod
     def _tool_activity(name: str) -> str:
@@ -1742,7 +2359,7 @@ class BaymaxWindow(QMainWindow):
             level = event.get("level_label") or event.get("permission") or ""
             if level and level not in ("读取", "read"):
                 self._set_activity(f"等待你确认：{name}（{level}）")
-                self.chat.add_notice(f"需要确认：{name} · {level}")
+                self.chat.add_meta(f"需要确认：{name} · {level}")
         elif kind == "tool_result":
             if event.get("ok") is False:
                 self.chat.add_notice(
@@ -1784,11 +2401,19 @@ class BaymaxWindow(QMainWindow):
         self._streamed_chars += len(text)
 
     # ---- 语音输入（ASR） ----
+    def _set_asr_state(self, tip: str, enabled: bool = True,
+                       listening: bool = False):
+        """图标按钮没有文字，状态靠提示、颜色和按下态表达。"""
+        self.asr_btn.setToolTip(tip)
+        self.asr_btn.setEnabled(enabled)
+        self.asr_btn.setChecked(listening)
+        self.asr_btn.set_icon_color(
+            "#b3261e" if listening else ("#4d675a" if enabled else "#a9b8b0"))
+
     def _toggle_asr(self):
         if self._asr_worker and self._asr_worker.isRunning():
             self._asr_worker.stop()
-            self.asr_btn.setText("结束中…")
-            self.asr_btn.setEnabled(False)
+            self._set_asr_state("结束中…", enabled=False)
             return
         ok, reason = asr.model_available()
         if not ok:
@@ -1809,20 +2434,17 @@ class BaymaxWindow(QMainWindow):
         self._asr_worker.error.connect(self._on_asr_error)
         self._asr_worker.state.connect(self._on_asr_state)
         self._asr_worker.finished.connect(self._on_asr_finished)
-        self.asr_btn.setText("准备中…")
-        self.asr_btn.setEnabled(False)
+        self._set_asr_state("准备中…", enabled=False)
         self._asr_worker.start()
 
     def _on_asr_state(self, state: str):
         if self._asr_ignore_result:
             return
         if state == "loading":
-            self.asr_btn.setText("准备中…")
-            self.asr_btn.setEnabled(False)
+            self._set_asr_state("准备中…", enabled=False)
         elif state == "listening":
-            self.asr_btn.setText("停止录音")
-            self.asr_btn.setEnabled(True)
-            self.input.setPlaceholderText("正在听…… 说完点“停止录音”")
+            self._set_asr_state("停止录音", enabled=True, listening=True)
+            self.input.setPlaceholderText("正在听…… 说完再点一下麦克风")
 
     def _on_asr_partial(self, text: str):
         if self._asr_ignore_result:
@@ -1845,7 +2467,7 @@ class BaymaxWindow(QMainWindow):
             if self._asr_partial_text and \
                     self.input.text().strip() == self._asr_partial_text.strip():
                 self.input.clear()
-            self.input.setPlaceholderText("没听清，点“语音输入”再试一次")
+            self.input.setPlaceholderText("没听清，点一下麦克风再试一次")
 
     def _on_asr_error(self, message: str):
         if self._asr_ignore_result:
@@ -1856,8 +2478,7 @@ class BaymaxWindow(QMainWindow):
         self._asr_ignore_result = False
         self._asr_partial_text = ""
         self._asr_worker = None
-        self.asr_btn.setText("语音输入")
-        self.asr_btn.setEnabled(True)
+        self._set_asr_state("语音输入：点一下开始，再点一下停止")
         self.input.setPlaceholderText("说说要做的事，例如：明早八点提醒我")
 
     # ---- 语音 ----
@@ -1876,6 +2497,7 @@ class BaymaxWindow(QMainWindow):
     def _toggle_voice(self, on: bool):
         voice.speaker.set_enabled(on)
         self.settings.setValue("tts_enabled", bool(on))
+        self.voice_check.set_icon_color("#2f7d62" if on else "#4d675a")
         if on:
             voice.speaker.warmup()
             voice.speaker.speak(voice.sample_text())
@@ -1901,13 +2523,9 @@ class BaymaxWindow(QMainWindow):
         detail = json.dumps(audit.redact(args or {}), ensure_ascii=False)
         if len(detail) > 400:
             detail = detail[:400] + "…"
-        return QMessageBox.question(
-            self, f"权限确认 · {permissions.label(level)}",
-            f"Andy 想执行工具：\n{tool}\n\n权限级别：{permissions.label(level)}\n"
-            f"参数（已脱敏）：{detail}\n\n允许这次执行吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes
+        return PermissionDialog.ask(
+            self, tool, level, permissions.label(level), detail,
+            subtitle="本次操作会写入你的数据，需要你点头")
 
     def _confirm_mcp(self, server: str, tool: str, args: dict) -> bool:
         if threading.current_thread() is threading.main_thread():
@@ -1925,15 +2543,12 @@ class BaymaxWindow(QMainWindow):
             event.set()
 
     def _ask_mcp_confirm(self, server: str, tool: str, args: dict) -> bool:
-        detail = json.dumps(args or {}, ensure_ascii=False)
+        detail = json.dumps(audit.redact(args or {}), ensure_ascii=False)
         if len(detail) > 300:
             detail = detail[:300] + "…"
-        return QMessageBox.question(
-            self, "MCP 写入确认",
-            f"MCP 服务「{server}」请求执行写入工具：\n{tool}\n\n参数：{detail}\n\n允许执行吗？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes
+        return PermissionDialog.ask(
+            self, tool, "write_local", "写入 · 需确认", detail,
+            subtitle=f"MCP 服务「{server}」请求执行写入工具")
 
     def _on_routine_preview(self, result: dict):
         """例程到点：先弹预览，不朗读、不打断当前对话"""
@@ -1967,15 +2582,20 @@ class BaymaxWindow(QMainWindow):
     def _on_reminder(self, payload: dict):
         content = payload.get("content", "")
         prefix = "补发" if payload.get("type") == "catch_up" else "提醒"
+        rid = int(payload.get("id") or 0)
         if getattr(self, "chat", None) is not None:
-            self.chat.add_notice(f"⏰ {prefix}：{content}")
-        self.toast.setText(f"⏰ {prefix}：{content}")
-        self.toast.show()
-        self._toast_timer.start(8000)
+            self.chat.add_notice(f"⏰ {prefix}：{content}", reminder_id=rid)
+        reminder_sound.play(self.settings.value("reminder_sound", "", type=str) or "")
+        self._toast(f"⏰ {prefix}：{content}", "info", 8000)
         QApplication.alert(self, 0)
         self._refresh_all()
         if voice.speaker.enabled:
             voice.speaker.speak(f"提醒：{content}")
+
+    def _edit_reminder_by_id(self, reminder_id: int):
+        self.tabs.setCurrentWidget(self.reminder_page)
+        if self.reminder_page.select_reminder(reminder_id):
+            self.reminder_page.edit_reminder()
 
     def closeEvent(self, event):
         if self._asr_worker and self._asr_worker.isRunning():

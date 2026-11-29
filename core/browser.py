@@ -223,6 +223,35 @@ def _browser_exe() -> str:
     return ""
 
 
+def render_dom(url: str, timeout: int = 40) -> dict:
+    """用本机 Edge/Chrome 的 headless 模式执行 JS 后取 DOM，不点页面。"""
+    check = check_url(url)
+    if not check["ok"]:
+        return {"ok": False, "error": check["error"]}
+    exe = _browser_exe()
+    if not exe:
+        return {"ok": False, "error": "本机没找到 Edge/Chrome，无法动态渲染"}
+    os.makedirs(LOG_DIR, exist_ok=True)
+    import tempfile
+    profile = tempfile.mkdtemp(prefix="andy_render_")
+    cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run",
+           "--no-default-browser-check", "--hide-scrollbars",
+           f"--user-data-dir={profile}", "--virtual-time-budget=4000",
+           "--dump-dom", check["url"]]
+    try:
+        proc = subprocess.run(cmd, timeout=timeout, capture_output=True,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception as e:
+        return {"ok": False, "error": f"动态渲染失败：{e}"}
+    finally:
+        shutil.rmtree(profile, ignore_errors=True)
+    html = (proc.stdout or b"").decode("utf-8", "replace").strip()
+    if not html:
+        tail = (proc.stderr or b"")[-200:].decode("utf-8", "ignore")
+        return {"ok": False, "error": f"动态渲染没有输出（退出码 {proc.returncode}）{tail}"}
+    return {"ok": True, "html": html, "bytes": len(html.encode("utf-8"))}
+
+
 def screenshot(url: str, path: str = None) -> dict:
     """headless 截图（只打开页面，不点击）。没有 Edge/Chrome 时明确返回不可用"""
     check = check_url(url)
@@ -277,7 +306,7 @@ def history(limit: int = 20) -> list:
 
 
 def fetch(url: str, query: str = "", max_chars: int = None,
-          want_screenshot: bool = False) -> dict:
+          want_screenshot: bool = False, dynamic: bool = False) -> dict:
     """只读读一页：返回标题、正文摘录、来源链接、可选截图路径"""
     check = check_url(url)
     if not check["ok"]:
@@ -298,6 +327,16 @@ def fetch(url: str, query: str = "", max_chars: int = None,
     final_url = page["url"]
     title = page_title(html)
     text = html_to_text(html)
+    rendered = False
+    # 静态抓取几乎没内容（SPA / JS 渲染）时自动改用 headless DOM
+    if dynamic or len(text) < 200:
+        dom = render_dom(final_url)
+        if dom.get("ok"):
+            dom_text = html_to_text(dom["html"])
+            if len(dom_text) > len(text):
+                html, text = dom["html"], dom_text
+                title = page_title(html) or title
+                rendered = True
     terms = _terms(query)
     body = _pick(text, terms, max_chars or BROWSER_MAX_CHARS)
     shot = screenshot(final_url) if want_screenshot else None
@@ -318,6 +357,7 @@ def fetch(url: str, query: str = "", max_chars: int = None,
         "host": urlparse(final_url).hostname,
         "text": body,
         "chars": len(text),
+        "rendered": rendered,
         "truncated": len(body) < len(text),
         "citation": f"[{title}]({final_url})",
         "elapsed_ms": entry["elapsed_ms"],

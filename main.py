@@ -154,6 +154,9 @@ def run_gui(selftest: bool = False, setup: bool = False):
     if selftest:
         import os
         from config import LOG_DIR
+        from core import desktop_ops
+        logger.info("桌面控件点击: %s",
+                    "OK" if desktop_ops.uiautomation_available() else "不可用（uiautomation 缺失）")
         shot = os.path.join(LOG_DIR, "selftest_window.png")
 
         def capture():

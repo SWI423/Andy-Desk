@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, List, Optional
 from config import (BASE_DIR, MCP_ALLOW_WRITE, MCP_CONFIG_PATH, MCP_ENABLED,
                     MCP_MAX_TOOLS, MCP_TIMEOUT)
 from console import logger
+import requests
 
 PROTOCOL_VERSION = "2024-11-05"
 _CLIENT_INFO = {"name": "Andy", "version": "1.0.0"}
@@ -82,6 +83,25 @@ class ServerConfig:
     allow_write: bool = False
     assume_read_only: bool = False
     timeout: float = 20.0
+    transport: str = "stdio"          # stdio / http
+    url: str = ""                     # transport=http 时的 MCP 端点
+    headers: Dict[str, str] = field(default_factory=dict)
+    tool_permissions: Dict[str, str] = field(default_factory=dict)
+
+
+def _tool_permissions(item: dict) -> Dict[str, str]:
+    """按工具覆盖权限：{"tools": {"search": "read", "write": "confirm"}}"""
+    raw = item.get("tools") or item.get("tool_permissions") or {}
+    out: Dict[str, str] = {}
+    if not isinstance(raw, dict):
+        return out
+    for name, value in raw.items():
+        if isinstance(value, dict):
+            value = value.get("permission") or value.get("level")
+        level = str(value or "").strip().lower()
+        if level in ("read", "confirm", "deny", "write", "write_local"):
+            out[str(name)] = "confirm" if level in ("write", "write_local") else level
+    return out
 
 
 def load_servers(path: str = None) -> Dict[str, ServerConfig]:
@@ -98,11 +118,21 @@ def load_servers(path: str = None) -> Dict[str, ServerConfig]:
             logger.warning("[mcp] 跳过配置 %s：不是对象", name)
             continue
         command = _expand(str(item.get("command") or "")).strip()
-        if not command:
+        url = _expand(str(item.get("url") or item.get("endpoint") or "")).strip()
+        transport = str(item.get("transport") or ("http" if url and not command else "stdio")).lower()
+        if transport not in ("stdio", "http"):
+            logger.warning("[mcp] 跳过配置 %s：不支持的 transport=%s", name, transport)
+            continue
+        if transport == "stdio" and not command:
             logger.warning("[mcp] 跳过配置 %s：缺少 command", name)
+            continue
+        if transport == "http" and not url:
+            logger.warning("[mcp] 跳过配置 %s：缺少 url", name)
             continue
         args = [_expand(str(a)) for a in (item.get("args") or [])]
         env = {str(k): _expand(str(v)) for k, v in (item.get("env") or {}).items()}
+        headers = {str(k): _expand(str(v))
+                   for k, v in (item.get("headers") or {}).items()}
         cwd = _expand(str(item.get("cwd") or ""))
         if cwd and not os.path.isabs(cwd):
             cwd = os.path.join(config_dir, cwd)
@@ -116,6 +146,10 @@ def load_servers(path: str = None) -> Dict[str, ServerConfig]:
             allow_write=bool(item.get("allow_write", False)),
             assume_read_only=bool(item.get("assume_read_only", False)),
             timeout=float(item.get("timeout") or MCP_TIMEOUT),
+            transport=transport,
+            url=url,
+            headers=headers,
+            tool_permissions=_tool_permissions(item),
         )
     return servers
 
@@ -320,6 +354,154 @@ class MCPClient:
         return {"ok": True, "content": text, "server": self.cfg.name}
 
 
+class HTTPMCPClient:
+    """远程 MCP（Streamable HTTP）：一个端点 + 可选会话头，无本地子进程。"""
+
+    def __init__(self, cfg: ServerConfig):
+        self.cfg = cfg
+        self.session_id = ""
+        self.server_info: dict = {}
+        self._http = requests.Session()
+
+    def start(self):
+        if not self.cfg.url.lower().startswith(("http://", "https://")):
+            raise MCPError(f"{self.cfg.name} 的 url 必须是 http/https")
+        logger.info("[mcp] 连接远程 %s: %s", self.cfg.name, self.cfg.url)
+        self._initialize()
+
+    def stop(self):
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
+    def _headers(self) -> Dict[str, str]:
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": PROTOCOL_VERSION,
+        }
+        headers.update(self.cfg.headers)
+        if self.session_id:
+            headers["Mcp-Session-Id"] = self.session_id
+        return headers
+
+    def _parse_sse(self, response, req_id: str) -> Optional[dict]:
+        """从 text/event-stream 里取第一条 id 匹配的 JSON-RPC 响应。"""
+        data_lines: List[str] = []
+        for line in response.iter_lines(decode_unicode=True):
+            if line is None:
+                continue
+            line = line.strip()
+            if line.startswith("data:"):
+                data_lines.append(line[5:].strip())
+                continue
+            if line == "" and data_lines:
+                raw = "\n".join(data_lines)
+                data_lines = []
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(msg, dict) and str(msg.get("id")) == str(req_id):
+                    return msg
+        if data_lines:
+            try:
+                msg = json.loads("\n".join(data_lines))
+            except json.JSONDecodeError:
+                return None
+            if isinstance(msg, dict) and str(msg.get("id")) == str(req_id):
+                return msg
+        return None
+
+    def _request(self, method: str, params: dict, timeout: float = None) -> dict:
+        req_id = uuid.uuid4().hex
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}
+        wait = timeout if timeout is not None else self.cfg.timeout
+        try:
+            resp = self._http.post(self.cfg.url, json=payload, headers=self._headers(),
+                                   timeout=wait, stream=True)
+        except requests.RequestException as e:
+            raise MCPError(f"{self.cfg.name} 请求失败：{e}")
+        session = resp.headers.get("Mcp-Session-Id")
+        if session:
+            self.session_id = session
+        if resp.status_code >= 400:
+            body = (resp.text or "")[:300]
+            raise MCPError(f"{self.cfg.name} HTTP {resp.status_code}：{body}")
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        if "text/event-stream" in ctype:
+            msg = self._parse_sse(resp, req_id)
+        else:
+            try:
+                data = resp.json()
+            except ValueError:
+                raise MCPError(f"{self.cfg.name} 返回的不是 JSON：{(resp.text or '')[:200]}")
+            if isinstance(data, list):
+                msg = next((m for m in data if str(m.get("id")) == str(req_id)), None)
+            else:
+                msg = data
+        if not isinstance(msg, dict):
+            raise MCPError(f"{self.cfg.name} 没有返回 {method} 的响应")
+        if "error" in msg:
+            err = msg.get("error") or {}
+            raise MCPError(f"{self.cfg.name} {method} 返回错误：{err.get('message') or err}")
+        return msg.get("result") or {}
+
+    def _notify(self, method: str, params: dict = None):
+        payload = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+        try:
+            self._http.post(self.cfg.url, json=payload, headers=self._headers(),
+                            timeout=self.cfg.timeout)
+        except requests.RequestException as e:
+            logger.warning("[mcp:%s] 通知 %s 失败: %s", self.cfg.name, method, e)
+
+    def _initialize(self):
+        result = self._request("initialize", {
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": _CLIENT_INFO,
+        })
+        self.server_info = result.get("serverInfo") or {}
+        self._notify("notifications/initialized", {})
+        logger.info("[mcp:%s] 已连接远程 %s", self.cfg.name,
+                    self.server_info.get("name") or "server")
+
+    def list_tools(self) -> List[dict]:
+        tools: List[dict] = []
+        cursor = None
+        for _ in range(10):
+            params = {"cursor": cursor} if cursor else {}
+            result = self._request("tools/list", params)
+            batch = result.get("tools") or []
+            if not isinstance(batch, list):
+                raise MCPError(f"{self.cfg.name} tools/list 返回格式错误")
+            tools.extend(batch)
+            cursor = result.get("nextCursor")
+            if not cursor:
+                break
+        return tools
+
+    def call_tool(self, name: str, arguments: dict) -> dict:
+        result = self._request("tools/call", {"name": name, "arguments": arguments or {}})
+        is_error = bool(result.get("isError"))
+        structured = result.get("structuredContent")
+        if isinstance(structured, dict):
+            out = dict(structured)
+            out.setdefault("ok", not is_error)
+            return out
+        texts = []
+        for item in result.get("content") or []:
+            if isinstance(item, dict) and item.get("type") == "text":
+                texts.append(str(item.get("text") or ""))
+            elif isinstance(item, dict):
+                texts.append(f"[{item.get('type') or 'content'} 已返回]")
+        text = "\n".join(t for t in texts if t).strip()
+        if is_error:
+            return {"ok": False, "error": text or "MCP 工具返回错误"}
+        return {"ok": True, "content": text, "server": self.cfg.name}
+
+
 class MCPManager:
     """多 server 管理 + 工具适配 + 权限网关"""
 
@@ -367,7 +549,7 @@ class MCPManager:
                 continue
             if self.timeout and not cfg.timeout:
                 cfg.timeout = self.timeout
-            client = MCPClient(cfg)
+            client = HTTPMCPClient(cfg) if cfg.transport == "http" else MCPClient(cfg)
             try:
                 client.start()
                 raw_tools = client.list_tools()
@@ -402,6 +584,12 @@ class MCPManager:
         read_only = annotations.get("readOnlyHint") is True
         if not read_only and cfg.assume_read_only:
             read_only = True
+        override = cfg.tool_permissions.get(tool_name)
+        if override == "read":
+            read_only = True
+        elif override in ("confirm", "deny"):
+            read_only = False
+        permission = override or ("read" if read_only else "write_local")
         description = str(raw.get("description") or f"{server} 提供的 {tool_name} 工具")
         schema = raw.get("inputSchema") or {"type": "object", "properties": {}}
         if not isinstance(schema, dict) or schema.get("type") != "object":
@@ -411,6 +599,7 @@ class MCPManager:
             "tool": tool_name,
             "fn_name": fn_name,
             "read_only": read_only,
+            "permission": permission,
             "allow_write": bool(self.allow_write and cfg.allow_write),
             "schema": {
                 "type": "function",
@@ -432,6 +621,10 @@ class MCPManager:
         if not adapter:
             return {"ok": False, "error": f"未知 MCP 工具 {fn_name}"}
         if not adapter["read_only"]:
+            if adapter.get("permission") == "deny":
+                return {"ok": False,
+                        "error": (f"MCP 工具 {adapter['server']}/{adapter['tool']} 已被配置禁用；"
+                                  "如确需使用，请在 mcp_servers.json 的 tools 里改成 read 或 confirm")}
             if not adapter["allow_write"]:
                 return {"ok": False,
                         "error": (f"MCP 工具 {adapter['server']}/{adapter['tool']} 属于写入型，"
@@ -462,11 +655,14 @@ class MCPManager:
         return bool(adapter and not adapter["read_only"])
 
     def permission_of(self, fn_name: str) -> str:
-        """MCP 工具映射到宿主权限级别：只读=read，写入=write_local"""
+        """MCP 工具映射到宿主权限级别：read / write_local / account(禁用)"""
         adapter = self._by_name.get(fn_name)
         if adapter is None:
             return "write_local"
-        return "read" if adapter["read_only"] else "write_local"
+        perm = adapter.get("permission") or ("read" if adapter["read_only"] else "write_local")
+        if perm == "deny":
+            return "account"
+        return "read" if perm == "read" else "write_local"
 
     def status(self) -> dict:
         return {

@@ -106,3 +106,26 @@ def test_history_reads_jsonl(tmp_path, monkeypatch):
 
 def test_health_check():
     assert browser.health_check() is True
+
+
+def test_fetch_falls_back_to_headless_dom(monkeypatch, tmp_path):
+    """静态 HTML 几乎没有正文时，自动用 headless DOM 的结果。"""
+    monkeypatch.setattr(browser, "LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(browser, "check_url", lambda url: {
+        "ok": True, "url": "https://docs.python.org/3/", "host": "docs.python.org", "error": ""})
+    monkeypatch.setattr(browser, "_http_get", lambda url: {
+        "status": 200, "headers": {"Content-Type": "text/html"},
+        "encoding": "utf-8", "url": url,
+        "body": b"<html><body><div id='app'></div></body></html>"})
+    monkeypatch.setattr(browser, "render_dom", lambda url, timeout=40: {
+        "ok": True, "html": "<html><head><title>渲染后</title></head>"
+                            "<body><p>" + "动态内容" * 80 + "</p></body></html>"})
+    out = browser.fetch("https://docs.python.org/3/")
+    assert out["ok"] is True and out["rendered"] is True
+    assert out["title"] == "渲染后" and "动态内容" in out["text"]
+
+
+def test_render_dom_without_browser(monkeypatch):
+    monkeypatch.setattr(browser, "_browser_exe", lambda: "")
+    res = browser.render_dom("https://docs.python.org/3/")
+    assert res["ok"] is False and "Edge/Chrome" in res["error"]

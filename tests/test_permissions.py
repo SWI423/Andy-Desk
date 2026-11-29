@@ -27,6 +27,21 @@ def test_read_is_allowed_without_confirm(ask_mode):
     assert r["decision"] == "allow"
 
 
+def test_tool_level_override_denies_read(ask_mode, monkeypatch):
+    monkeypatch.setitem(ask_mode.TOOL_PERMISSIONS, "web_fetch", "deny")
+    r = ask_mode.request("web_fetch", "network", {"url": "https://example.com"})
+    assert r["allowed"] is False
+    assert r["decision"] == "deny"
+    assert "TOOL_PERMISSIONS" in r["reason"]
+
+
+def test_tool_level_override_allows_write(ask_mode, monkeypatch):
+    monkeypatch.setitem(ask_mode.TOOL_PERMISSIONS, "task_create", "allow")
+    r = ask_mode.request("task_create", "write_local", {"title": "x"})
+    assert r["allowed"] is True
+    assert r["decision"] == "allow"
+
+
 def test_write_without_channel_is_refused(ask_mode):
     r = ask_mode.request("task_create", "write_local", {"title": "x"})
     assert r["allowed"] is False

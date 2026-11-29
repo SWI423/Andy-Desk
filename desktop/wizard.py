@@ -52,7 +52,7 @@ def needs_setup() -> bool:
 class SetupWizard(QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Andy 首次设置")
+        self.setWindowTitle("Andy 设置")
         self.resize(560, 560)
         self.setModal(True)
         lay = QVBoxLayout(self)
@@ -131,7 +131,7 @@ class SetupWizard(QDialog):
         lay.addStretch(1)
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
-        self.buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存并启动")
+        self.buttons.button(QDialogButtonBox.StandardButton.Save).setText("保存")
         self.buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("稍后设置")
         self.buttons.accepted.connect(self._save)
         self.buttons.rejected.connect(self.reject)

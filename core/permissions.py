@@ -9,7 +9,8 @@
 
 import threading
 
-from config import APPROVAL_MODE, PERMISSION_LEVELS, PERMISSION_POLICY
+from config import (APPROVAL_MODE, PERMISSION_LEVELS, PERMISSION_POLICY,
+                    TOOL_PERMISSIONS)
 
 LEVELS = PERMISSION_LEVELS
 LEVEL_LABELS = {
@@ -64,6 +65,12 @@ def label(level: str) -> str:
     return LEVEL_LABELS.get(level, level)
 
 
+def rule_for(tool: str, level: str) -> str:
+    """工具级覆盖优先于级别默认：allow / confirm / deny。"""
+    override = TOOL_PERMISSIONS.get(tool)
+    return override or policy_for(level)
+
+
 def request(tool: str, level: str, args: dict = None, source: str = "agent") -> dict:
     """
     判定一次工具调用能不能执行。
@@ -72,13 +79,14 @@ def request(tool: str, level: str, args: dict = None, source: str = "agent") -> 
     保证“一次调用只对应一条审计”，避免一半记录。
     """
     level = level if level in LEVELS else "execute"
-    rule = policy_for(level)
+    rule = rule_for(tool, level)
     if rule == "allow":
         return {"allowed": True, "decision": "allow",
                 "reason": f"{label(level)}默认放行"}
     if rule == "deny":
         return {"allowed": False, "decision": "deny",
-                "reason": f"{label(level)}已禁用；需要时在 .env 里调整 PERMISSION_POLICY"}
+                "reason": (f"{label(level)}已禁用；需要时在 .env 里调整 "
+                           "PERMISSION_POLICY 或 TOOL_PERMISSIONS")}
 
     # rule == confirm
     if _AUTO["reason"] or APPROVAL_MODE == "auto":
@@ -103,6 +111,7 @@ def request(tool: str, level: str, args: dict = None, source: str = "agent") -> 
 def summary() -> dict:
     return {
         "policy": policy(),
+        "tool_overrides": dict(TOOL_PERMISSIONS),
         "approval_mode": APPROVAL_MODE,
         "auto": _AUTO["reason"],
         "confirm_channel": bool(_CONFIRM["fn"]),

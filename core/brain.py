@@ -244,13 +244,18 @@ def needs_time_clarify(text: str) -> bool:
 _CLAIM_PAT = re.compile(
     r"已(经)?(设置|设好|记下|记好|记住|记录|创建|新建|添加|加入|标记|更新|改成|完成|安排|删除|取消|存|办|弄|搞)"
     r"|(设置|记下|记好|记住|记录|创建|新建|添加|加入|标记|更新|改|完成|安排|删除|取消|存|办|弄|搞定)了")
+# 英文回复同样要拦“嘴上说做了”：只认过去式/完成态，避免把“I can ...”误判
+_CLAIM_PAT_EN = re.compile(
+    r"\b(deleted|removed|created|updated|added|saved|scheduled)\b", re.I)
 # 未来式承诺：没命中“已…”也可能是在说“我会每天叫你”，同样要求真落库
 _PROMISE_PAT = re.compile(
     r"(会|每天|以后|到时|到时候|明早|明天)[^。！？]{0,12}(叫你|喊你|提醒你|通知你|设好闹钟|定好闹钟)"
     r"|(叫你|喊你)[^。！？]{0,6}(起床|起来)")
-_NEGATIVE_PAT = re.compile(r"不会|没法|不能|做不到|没记|没设|失败")
+_NEGATIVE_PAT = re.compile(
+    r"不会|没法|不能|做不到|没记|没设|失败|"
+    r"\b(haven'?t|hasn'?t|didn'?t|cannot|can'?t|unable|failed)\b", re.I)
 _WRITE_TOOLS = {"task_create", "task_update", "task_breakdown",
-                "memory_save", "reminder_create",
+                "memory_save", "reminder_create", "reminder_delete",
                 "desktop_open", "desktop_screenshot", "desktop_click"}
 
 
@@ -259,6 +264,11 @@ def force_tool_for(text: str):
     t = text or ""
     if any(k in t for k in _REMINDER_KW) and _CLOCK_PAT.search(t):
         return "reminder_create"
+    # 提醒的删除/查看必须真调工具，不能只靠模型自由发挥
+    if "提醒" in t and any(k in t for k in ("删", "清空", "清理", "取消", "去掉")):
+        return "reminder_delete"
+    if "提醒" in t and any(k in t for k in ("哪些", "看看", "列出", "还有", "查一下", "查看")):
+        return "reminder_list"
     if any(k in t for k in ("做完了", "完成了", "开始了", "做到一半", "进度", "取消")):
         return "task_update"
     if any(k in t for k in ("怎么样了", "进展", "到哪了", "完成了没", "做完了没")):
@@ -281,7 +291,8 @@ def claims_done(reply: str) -> bool:
     reply = reply or ""
     if reply.strip().endswith(("？", "?")) or _NEGATIVE_PAT.search(reply):
         return False
-    return bool(_CLAIM_PAT.search(reply) or _PROMISE_PAT.search(reply))
+    return bool(_CLAIM_PAT.search(reply) or _CLAIM_PAT_EN.search(reply)
+                or _PROMISE_PAT.search(reply))
 
 
 def _has_write_success(results: list) -> bool:

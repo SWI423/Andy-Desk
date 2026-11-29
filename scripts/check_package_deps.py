@@ -34,7 +34,7 @@ def system_dll_names() -> set[str]:
     for root in ROOTS:
         try:
             for name in os.listdir(root):
-                if name.lower().endswith(".dll"):
+                if name.lower().endswith((".dll", ".drv", ".ocx")):
                     names.add(name.lower())
         except OSError:
             continue

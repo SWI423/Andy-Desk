@@ -163,6 +163,16 @@ def focus_window(title: str) -> dict:
             "error": "" if ok else "系统拒绝了置顶（可能被前台锁定）"}
 
 
+def uiautomation_available() -> bool:
+    """探针：能否真正加载 UIAutomation DLL 并取到桌面根控件（打包后最易漏 DLL）。"""
+    try:
+        import uiautomation as auto
+        auto.GetRootControl()
+        return True
+    except Exception:
+        return False
+
+
 def click_control(window_title: str, control_name: str) -> dict:
     """
     只点“已知窗口里的已知控件名”。依赖 uiautomation；未安装时明确返回不支持，

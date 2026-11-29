@@ -161,6 +161,23 @@ def _perm_policy() -> dict:
 
 
 PERMISSION_POLICY = _perm_policy()
+
+
+def _tool_permissions() -> dict:
+    """按工具覆盖权限：TOOL_PERMISSIONS=task_create:confirm,web_fetch:read"""
+    overrides = {}
+    raw = os.getenv("TOOL_PERMISSIONS", "").strip()
+    for part in raw.split(","):
+        if ":" not in part:
+            continue
+        tool, level = part.split(":", 1)
+        tool, level = tool.strip(), level.strip().lower()
+        if tool and level in ("allow", "confirm", "deny"):
+            overrides[tool] = level
+    return overrides
+
+
+TOOL_PERMISSIONS = _tool_permissions()
 # ask = 弹窗/终端确认；auto = 受信任脚本与自动化测试（审计里记 auto）
 APPROVAL_MODE = os.getenv("ANDY_APPROVAL_MODE", "ask").strip().lower()
 

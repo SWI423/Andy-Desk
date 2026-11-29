@@ -111,8 +111,37 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "reminder_list",
-            "description": "查看当前启用的提醒。用户问「我设了哪些提醒」时调用。",
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "description": ("查看提醒清单（默认含已停用）。用户问「我设了哪些提醒/还有哪些提醒」时调用；"
+                            "删除前先用它确认 id，避免删错。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "include_disabled": {"type": "boolean",
+                                         "description": "是否包含已停用的提醒，默认 true"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reminder_delete",
+            "description": ("删除提醒。用户说「删掉某个提醒/把提醒都删了」时调用。"
+                            "按 id 或内容删除；内容匹配到多条时不要猜，返回候选让用户选；"
+                            "只有用户明确说「全部/所有」才用 all=true。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "reminder_id": {"type": "integer",
+                                    "description": "提醒 id，从 reminder_list 取"},
+                    "content": {"type": "string",
+                                "description": "提醒内容，精确匹配优先，其次包含匹配"},
+                    "all": {"type": "boolean",
+                            "description": "true=删除全部提醒（含停用）；仅限用户明确要求全部删除"},
+                },
+                "required": [],
+            },
         },
     },
     {
@@ -166,6 +195,9 @@ TOOLS = [
                     "query": {"type": "string", "description": "想找的内容关键词，用于挑相关段落"},
                     "screenshot": {"type": "boolean",
                                    "description": "是否顺手截一张页面图（默认 false）"},
+                    "dynamic": {"type": "boolean",
+                                "description": ("页面靠 JS 渲染、正文抓不到时设为 true；"
+                                                "会调用本机 Edge/Chrome headless 执行脚本（默认自动判断）")},
                 },
                 "required": ["url"],
             },
@@ -328,11 +360,70 @@ def _tool_reminder_create(content, rule_type, rule_expr, task_id=None):
                                      task_id=int(task_id) if task_id else None)
 
 
-def _tool_reminder_list():
-    rows = scheduler.list_reminders()
+def _tool_reminder_list(include_disabled=True):
+    if isinstance(include_disabled, str):
+        include_disabled = include_disabled.strip().lower() not in ("0", "false", "no")
+    rows = scheduler.list_reminders(enabled_only=False)
+    if not include_disabled:
+        rows = [r for r in rows if r.get("enabled")]
     return {"ok": True, "count": len(rows),
             "reminders": [{"id": r["id"], "content": r["content"], "rule": r["rule_desc"],
-                           "next": r["next_fire_at"], "missed": r["missed_count"]} for r in rows]}
+                           "next": r["next_fire_at"], "enabled": bool(r.get("enabled")),
+                           "missed": r["missed_count"]} for r in rows]}
+
+
+def _tool_reminder_delete(reminder_id=None, content=None, all=False):
+    if isinstance(all, str):
+        all = all.strip().lower() in ("1", "true", "yes", "all")
+    rows = scheduler.list_reminders(enabled_only=False)
+    if not rows:
+        return {"ok": True, "count": 0, "deleted": [], "message": "现在没有提醒"}
+
+    if all is True:
+        deleted = []
+        for row in rows:
+            res = scheduler.delete_reminder(row["id"])
+            if res.get("ok"):
+                deleted.append({"id": row["id"], "content": row["content"]})
+        return {"ok": True, "count": len(deleted), "deleted": deleted}
+
+    target = None
+    if reminder_id:
+        target = next((r for r in rows if int(r["id"]) == int(reminder_id)), None)
+        if not target:
+            return {"ok": False, "error": f"没有 id={reminder_id} 的提醒"}
+    elif content:
+        wanted = str(content).strip()
+        exact = [r for r in rows if str(r["content"]).strip() == wanted]
+        if len(exact) == 1:
+            target = exact[0]
+        elif len(exact) > 1:
+            return {"ok": False, "error": "有多条同名提醒，请指定 id",
+                    "candidates": [{"id": r["id"], "content": r["content"],
+                                    "rule": r["rule_desc"]} for r in exact]}
+        else:
+            key = wanted.lower().replace(" ", "")
+            loose = [r for r in rows
+                     if key and (key in str(r["content"]).lower().replace(" ", "")
+                                 or str(r["content"]).lower().replace(" ", "") in key)]
+            if len(loose) == 1:
+                target = loose[0]
+            elif len(loose) > 1:
+                return {"ok": False, "error": "匹配到多条提醒，请指定 id",
+                        "candidates": [{"id": r["id"], "content": r["content"],
+                                        "rule": r["rule_desc"]} for r in loose]}
+            else:
+                return {"ok": False, "error": f"没有找到内容包含「{wanted}」的提醒",
+                        "candidates": [{"id": r["id"], "content": r["content"],
+                                        "rule": r["rule_desc"]} for r in rows]}
+    else:
+        return {"ok": False, "error": "要删除哪条？请给 reminder_id、content，或明确说全部删除"}
+
+    res = scheduler.delete_reminder(target["id"])
+    if not res.get("ok"):
+        return res
+    return {"ok": True, "count": 1,
+            "deleted": [{"id": target["id"], "content": target["content"]}]}
 
 
 def _tool_overview_today():
@@ -362,8 +453,9 @@ def _tool_weekly_review():
             "memory_changes": r["memory_changes"], "markdown": r["markdown"]}
 
 
-def _tool_web_fetch(url, query="", screenshot=False):
-    return browser.fetch(url, query=query, want_screenshot=bool(screenshot))
+def _tool_web_fetch(url, query="", screenshot=False, dynamic=False):
+    return browser.fetch(url, query=query, want_screenshot=bool(screenshot),
+                         dynamic=bool(dynamic))
 
 
 def _tool_desktop_open(app):
@@ -407,6 +499,7 @@ TOOL_REGISTRY = {
     "task_breakdown": _tool_task_breakdown,
     "reminder_create": _tool_reminder_create,
     "reminder_list": _tool_reminder_list,
+    "reminder_delete": _tool_reminder_delete,
     "overview_today": _tool_overview_today,
     "memory_save": _tool_memory_save,
     "weekly_review": _tool_weekly_review,
@@ -428,6 +521,7 @@ TOOL_PERMISSIONS = {
     "task_breakdown": "write_local",
     "reminder_create": "write_local",
     "reminder_list": "read",
+    "reminder_delete": "write_local",
     "overview_today": "read",
     "memory_save": "write_local",
     "weekly_review": "read",

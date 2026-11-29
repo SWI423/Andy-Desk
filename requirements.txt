@@ -35,5 +35,5 @@ pytest>=7.0.0          # 单元测试
 # pyinstaller>=6.0     # packaging/build.ps1 使用；日常开发不必安装
 
 # === 可选能力（按需装，不装会明确降级）===
-# uiautomation>=2.0      # desktop_click 的已知控件点击；不装时该工具返回“不可用”
+uiautomation>=2.0; sys_platform == "win32"   # desktop_click 的已知控件点击
 # wxauto>=0.1.0          # 微信自动化（未接入）

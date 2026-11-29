@@ -100,7 +100,8 @@ for tool_name, tool_args in (("task_list", {"status": "todo"}), ("overview_today
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from desktop.main_window import (  # noqa: E402
-    BaymaxWindow, MemoryDialog, ReminderDialog, RoutineDialog, TaskDialog, VoiceDialog,
+    BaymaxWindow, MemoryDialog, ReminderDialog, RoutineDialog, TaskDialog,
+    TaskOverviewDialog, VoiceDialog,
 )
 from desktop.theme import STYLE  # noqa: E402
 from desktop.wizard import SetupWizard  # noqa: E402
@@ -126,6 +127,12 @@ app.processEvents()
 # 对话区放两轮示例，让首屏不是空白
 window.chat.add_user("明天要交周报，帮我记一下")
 window.chat.add_assistant("记好了：明天 20:00 交周报，已放进「工作」。")
+window.chat.finish_assistant()
+window.chat.add_meta("需要确认：reminder_create · 写入本地数据")
+window.chat.add_assistant(
+    "**明天安排**\n\n1. 上午改简历，重点补 AI 应用经历\n"
+    "2. 下午 16:00 前交周报\n\n`task_create` 已写入本地，共 2 项。")
+window.chat.finish_assistant()
 app.processEvents()
 
 tab_files = {
@@ -150,10 +157,26 @@ for i in range(window.tabs.count()):
 dlg = TaskDialog(default_domain="study")
 dlg.title_edit.setText("整理答辩 PPT 提纲")
 dlg.notes_edit.setPlainText("先列 5 页骨架，再补图")
+dlg.due_check.setChecked(True)
 dlg.show()
 app.processEvents()
-shot(dlg, "08_新建任务弹窗.png", "新建任务：标题/领域/优先级/截止/备注")
+shot(dlg, "08_新建任务弹窗.png", "新建任务：日期与时间分开，可键盘改，也可点日历")
 dlg.close()
+
+rows = [t for t in tasks.list_tasks(include_done=False, limit=200)
+        if t.get("due_at") and t["due_at"][:10] <= dt.date.today().isoformat()]
+ov = TaskOverviewDialog(f"今日到期 / 逾期 · {len(rows)} 项", rows, window)
+ov.show()
+app.processEvents()
+shot(ov, "15_统计卡清单.png", "点统计卡弹出的任务清单，双击打开对应任务")
+ov.close()
+
+first_reminder = scheduler.list_reminders()[0]
+rdlg = ReminderDialog(first_reminder)
+rdlg.show()
+app.processEvents()
+shot(rdlg, "16_编辑提醒弹窗.png", "点提醒气泡或双击列表行，改内容/日期/时间")
+rdlg.close()
 
 dlg = ReminderDialog()
 dlg.content_edit.setText("给导师发进度邮件")
@@ -191,18 +214,15 @@ app.processEvents()
 shot(dlg, "13_编辑记忆弹窗.png", "手动纠正记忆：内容/类别/置信度")
 dlg.close()
 
-box = QMessageBox(window)
-box.setWindowTitle("权限确认 · 写入本机数据")
-box.setText(
-    "Andy 想执行工具：\ntask_create\n\n权限级别：写入本机数据\n"
-    "参数（已脱敏）：{\"title\": \"交电费\", \"domain\": \"life\", \"due_at\": \"2026-11-29 20:00\"}\n\n"
-    "允许这次执行吗？")
-box.setIcon(QMessageBox.Icon.Question)
-box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-box.setDefaultButton(QMessageBox.StandardButton.No)
+from desktop.ui_widgets import PermissionDialog
+box = PermissionDialog(
+    "task_create", "write_local", "写入 · 需确认",
+    '{"title": "交电费", "domain": "life", "due_at": "2026-11-29 20:00", '
+    '"api_key": "****"}',
+    subtitle="本次操作会写入你的数据，需要你点头")
 box.show()
 app.processEvents()
-shot(box, "14_权限确认弹窗.png", "写/执行/联网前的确认，参数已脱敏")
+shot(box, "14_权限确认弹窗.png", "写/执行/联网前的确认，参数已脱敏，默认拒绝")
 box.close()
 
 # 真实对话全流程截图（由 smoke_gui.py 跑出来的，不是摆拍）

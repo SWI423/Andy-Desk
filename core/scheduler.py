@@ -133,6 +133,30 @@ def create_reminder(content: str, rule_type: str, rule_expr: str,
             "text": rule_text(rule_type, rule_expr)}
 
 
+def update_reminder(reminder_id: int, content: str, rule_type: str,
+                    rule_expr: str) -> dict:
+    """改内容与规则；保留启用状态，规则有效时重算下次触发时间。"""
+    row = db.query_one("SELECT * FROM reminders WHERE id=?", (int(reminder_id),))
+    if not row:
+        return {"ok": False, "error": "提醒不存在"}
+    content = (content or "").strip()
+    if not content:
+        return {"ok": False, "error": "提醒内容不能为空"}
+    ok, err = parse_expr(rule_type, rule_expr)
+    if not ok:
+        return {"ok": False, "error": err}
+    nxt = compute_next(rule_type, rule_expr)
+    if nxt is None:
+        return {"ok": False, "error": "这个时间已经过去了，请给一个未来时间"}
+    db.execute(
+        """UPDATE reminders SET content=?, rule_type=?, rule_expr=?, next_fire_at=?
+           WHERE id=?""",
+        (content, rule_type, rule_expr.strip(),
+         nxt.strftime("%Y-%m-%d %H:%M:%S"), int(reminder_id)))
+    return {"ok": True, "id": int(reminder_id),
+            "next_fire_at": nxt.strftime("%Y-%m-%d %H:%M")}
+
+
 def list_reminders(enabled_only: bool = True) -> list:
     sql = "SELECT * FROM reminders"
     if enabled_only:
