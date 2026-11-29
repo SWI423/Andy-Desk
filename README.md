@@ -331,7 +331,7 @@ voice（edge-tts → SAPI 兜底 → pygame 播放）
 
 每轮对话写 `logs/trajectory.jsonl`（输入、事件、工具参数/结果摘要、上下文摘要、耗时），可用 `read_trajectory(turn_id)` 回放。
 
-记忆设计见 `docs/MEMORY_DESIGN.md`；关键取舍与升级条件见 `docs/DECISIONS.md`。
+记忆设计见 `docs/MEMORY_DESIGN.md`；关键取舍与升级条件见 `docs/DECISIONS.md`；**逐功能规格 + 32 张验收卡见 `docs/SPEC.md`**（照它就能把全功能走一遍）。
 
 ---
 
