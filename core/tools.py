@@ -7,6 +7,7 @@ Function Calling 的工具契约（OpenAI 兼容格式）+ 注册表
 import json
 
 from core import tasks, scheduler, memory, review
+from core import browser, capabilities, desktop_ops, routine
 
 # ---------------- 工具说明书 ----------------
 
@@ -152,6 +153,117 @@ TOOLS = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": ("只读打开白名单里的网页并摘取正文。用户给了一个网址、或让你查某个文档页时调用。"
+                            "不会点击按钮、不会提交表单、不会登录。白名单外的域名会直接拒绝。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "http/https 网址"},
+                    "query": {"type": "string", "description": "想找的内容关键词，用于挑相关段落"},
+                    "screenshot": {"type": "boolean",
+                                   "description": "是否顺手截一张页面图（默认 false）"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_open",
+            "description": ("打开白名单里的本机应用（记事本/计算器/资源管理器/画图/浏览器/VS Code 等）。"
+                            "用户说「帮我打开某个程序」时调用；不接受任意命令。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app": {"type": "string",
+                            "enum": ["notepad", "calculator", "explorer", "paint",
+                                     "cmd", "edge", "chrome", "vscode", "taskmgr"],
+                            "description": "白名单应用名"},
+                },
+                "required": ["app"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_windows",
+            "description": "列出当前可见的窗口标题。用户问「现在开了哪些窗口/某个程序开着吗」时调用。只读。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keyword": {"type": "string", "description": "按标题关键词过滤，可省略"},
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_screenshot",
+            "description": "截一张当前屏幕全图，保存到本地。用户说「截个屏/看看当前屏幕」时调用。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_click",
+            "description": ("只在已知窗口里按控件名点一下（需要本机安装 uiautomation）。"
+                            "用户明确要求点某个按钮时调用；不按坐标点，不做任意点击。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_title": {"type": "string", "description": "窗口标题（可部分匹配）"},
+                    "control_name": {"type": "string", "description": "控件上的文字"},
+                },
+                "required": ["window_title", "control_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "skill_read",
+            "description": ("读取本地技能包正文。上下文里出现【可用技能包】且需要具体流程时调用；"
+                            "技能包是用户放在 capabilities/skills 下的 Markdown。"),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "技能名或目录名"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "routine_list",
+            "description": "列出本机定时例程（早间简报/截止盯防/面试准备）及其时间、启停状态。只读。",
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "routine_run",
+            "description": "立即生成一个例程的预览内容（不弹窗、不打扰，只把内容交给用户看）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "例程名，如 morning_brief"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
 ]
 
 
@@ -250,6 +362,44 @@ def _tool_weekly_review():
             "memory_changes": r["memory_changes"], "markdown": r["markdown"]}
 
 
+def _tool_web_fetch(url, query="", screenshot=False):
+    return browser.fetch(url, query=query, want_screenshot=bool(screenshot))
+
+
+def _tool_desktop_open(app):
+    return desktop_ops.open_app(app)
+
+
+def _tool_desktop_windows(keyword=""):
+    return desktop_ops.list_windows(keyword=keyword or "")
+
+
+def _tool_desktop_screenshot():
+    return desktop_ops.screenshot()
+
+
+def _tool_desktop_click(window_title, control_name):
+    return desktop_ops.click_control(window_title, control_name)
+
+
+def _tool_skill_read(name):
+    return capabilities.read_skill(name)
+
+
+def _tool_routine_list():
+    rows = [{"name": r.get("name"), "title": r.get("title"),
+             "schedule": r.get("schedule"), "enabled": r.get("enabled"),
+             "error": r.get("error", "")} for r in capabilities.recipes()]
+    return {"ok": True, "count": len(rows), "routines": rows}
+
+
+def _tool_routine_run(name):
+    r = routine.run(name, respect_quiet=False, force=True)
+    if not r.get("ok"):
+        return {"ok": False, "error": r.get("error") or r.get("reason") or "没有内容"}
+    return {"ok": True, "name": r["name"], "title": r["title"], "text": r["text"]}
+
+
 TOOL_REGISTRY = {
     "task_create": _tool_task_create,
     "task_list": _tool_task_list,
@@ -260,7 +410,47 @@ TOOL_REGISTRY = {
     "overview_today": _tool_overview_today,
     "memory_save": _tool_memory_save,
     "weekly_review": _tool_weekly_review,
+    "web_fetch": _tool_web_fetch,
+    "desktop_open": _tool_desktop_open,
+    "desktop_windows": _tool_desktop_windows,
+    "desktop_screenshot": _tool_desktop_screenshot,
+    "desktop_click": _tool_desktop_click,
+    "skill_read": _tool_skill_read,
+    "routine_list": _tool_routine_list,
+    "routine_run": _tool_routine_run,
 }
+
+# 权限声明（P2-1）：read 自动放行；write_local/execute/network 逐次确认；account 默认拒绝
+TOOL_PERMISSIONS = {
+    "task_create": "write_local",
+    "task_list": "read",
+    "task_update": "write_local",
+    "task_breakdown": "write_local",
+    "reminder_create": "write_local",
+    "reminder_list": "read",
+    "overview_today": "read",
+    "memory_save": "write_local",
+    "weekly_review": "read",
+    "web_fetch": "network",
+    "desktop_open": "execute",
+    "desktop_windows": "read",
+    "desktop_screenshot": "execute",
+    "desktop_click": "execute",
+    "skill_read": "read",
+    "routine_list": "read",
+    "routine_run": "read",
+}
+
+
+def permission_of(name: str) -> str:
+    """工具权限级别；MCP 工具按服务端只读声明推导"""
+    if name.startswith("mcp__"):
+        try:
+            from core import mcp_client
+            return mcp_client.permission_of(name)
+        except Exception:
+            return "write_local"
+    return TOOL_PERMISSIONS.get(name, "execute")
 
 
 def get_tools() -> list:
@@ -276,15 +466,16 @@ def get_tools() -> list:
     return merged
 
 
-def call_tool(name: str, args: dict) -> dict:
+def call_tool(name: str, args: dict, preapproved: bool = False) -> dict:
     """
     统一入口：任何工具异常都收敛成 {"ok": False, "error": ...} 回给模型，
-    不让一次工具失败打断整轮对话
+    不让一次工具失败打断整轮对话。
+    preapproved=True 表示权限闸门已经问过用户，MCP 内部不再重复确认。
     """
     if name.startswith("mcp__"):
         try:
             from core import mcp_client
-            return mcp_client.call_tool(name, args or {})
+            return mcp_client.call_tool(name, args or {}, preapproved=preapproved)
         except Exception as e:
             return {"ok": False, "error": f"MCP 工具调用失败：{e}"}
     fn = TOOL_REGISTRY.get(name)
@@ -304,4 +495,6 @@ def tools_json() -> str:
 
 
 def health_check() -> bool:
-    return len(TOOL_REGISTRY) == len(TOOLS) and bool(TOOLS)
+    return (len(TOOL_REGISTRY) == len(TOOLS)
+            and bool(TOOLS)
+            and set(TOOL_REGISTRY) == set(TOOL_PERMISSIONS))

@@ -1,6 +1,6 @@
 """
 桌面层 main_window.py
-- 左：三线看板（学习/工作/生活）+ 提醒页
+- 左：三线看板（学习/工作/生活）+ 提醒 / 记忆 / 知识 / 能力页
 - 右：对话 + 工具调用
 - 状态栏：今日概览
 扩展性：任务/提醒页只依赖 core 层的公开函数；新增能力只需在 core/tools.py 注册工具
@@ -20,10 +20,13 @@ from PyQt6.QtWidgets import (
     QCheckBox, QTextEdit, QMessageBox, QAbstractItemView, QHeaderView,
     QStackedWidget, QApplication, QDialogButtonBox, QFrame, QScrollArea,
     QSizePolicy, QGraphicsDropShadowEffect, QDoubleSpinBox, QFileDialog,
+    QTextBrowser,
 )
 
-from config import APP_NAME, DOMAINS, ensure_dirs
-from core import db, tasks, scheduler, voice, asr, memory, rag
+from config import (APP_NAME, CAPABILITIES_DIR, DOMAINS, USER_DATA_DIR,
+                    ensure_dirs, paths_report)
+from core import (db, tasks, scheduler, voice, asr, memory, rag, audit,
+                  capabilities, llm, permissions, routine)
 from core.agent_runtime import AgentRuntime
 
 
@@ -90,6 +93,16 @@ class SchedulerBridge(QObject):
 class MCPConfirmBridge(QObject):
     """后台对话线程 -> 主线程弹确认框：跨线程不能直接开 QMessageBox"""
     ask = pyqtSignal(str, str, dict, object, object)
+
+
+class ApprovalBridge(QObject):
+    """权限闸门：后台线程问，主线程弹"""
+    ask = pyqtSignal(str, str, dict, object, object)
+
+
+class RoutineBridge(QObject):
+    """例程后台线程 -> 主线程预览"""
+    preview = pyqtSignal(dict)
 
 
 # ============ 任务编辑对话框 ============
@@ -1042,6 +1055,218 @@ class KnowledgePage(QWidget):
             self.changed.emit()
 
 
+# ============ 例程预览 ============
+
+class RoutineDialog(QDialog):
+    """例程先预览：不弹系统通知、不朗读，用户收下才进对话"""
+
+    def __init__(self, result: dict, parent=None):
+        super().__init__(parent)
+        self.result = result
+        self.taken = False
+        self.setWindowTitle(f"例程预览 · {result.get('title') or result.get('name', '')}")
+        self.resize(460, 420)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(8)
+        head = QLabel("先给你看预览，确认后再收进对话")
+        head.setObjectName("muted")
+        lay.addWidget(head)
+        body = QTextBrowser()
+        body.setObjectName("preview")
+        body.setOpenExternalLinks(True)
+        body.setMarkdown(result.get("text") or "")
+        lay.addWidget(body, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        later = QPushButton("稍后再看")
+        later.setObjectName("ghost")
+        later.clicked.connect(self.reject)
+        take = QPushButton("收下")
+        take.setObjectName("primary")
+        take.clicked.connect(self._take)
+        row.addWidget(later)
+        row.addWidget(take)
+        lay.addLayout(row)
+
+    def _take(self):
+        self.taken = True
+        self.accept()
+
+
+# ============ 能力管理面板（P3-3）============
+
+class CapabilityPage(QWidget):
+    """本地工具箱：MCP / 技能包 / 配方 / 插件 + 最近审计；不是应用商店"""
+
+    changed = pyqtSignal()
+    TYPE_LABELS = {"mcp": "MCP 服务", "skill": "技能包",
+                   "recipe": "配方", "plugin": "插件"}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._items = []
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 6, 0, 0)
+        lay.setSpacing(6)
+
+        head = QHBoxLayout()
+        title = QLabel("能力目录")
+        title.setObjectName("h2")
+        head.addWidget(title)
+        self.path_label = QLabel(CAPABILITIES_DIR)
+        self.path_label.setObjectName("muted")
+        self.path_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        head.addWidget(self.path_label, 1)
+        lay.addLayout(head)
+
+        row = QHBoxLayout()
+        for text, fn in (("刷新", self.refresh), ("启用/禁用", self.toggle),
+                         ("读取技能", self.view_skill), ("打开目录", self.open_dir)):
+            b = QPushButton(text)
+            b.setObjectName("ghost")
+            b.clicked.connect(fn)
+            row.addWidget(b)
+        row.addStretch(1)
+        self.mode_label = QLabel("")
+        self.mode_label.setObjectName("muted")
+        row.addWidget(self.mode_label)
+        lay.addLayout(row)
+
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["类型", "名称", "说明/版本", "权限", "状态", "错误"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        lay.addWidget(self.table, 3)
+
+        audit_head = QHBoxLayout()
+        audit_title = QLabel("最近工具审计")
+        audit_title.setObjectName("h2")
+        audit_head.addWidget(audit_title)
+        self.audit_stats = QLabel("")
+        self.audit_stats.setObjectName("muted")
+        audit_head.addWidget(self.audit_stats, 1)
+        lay.addLayout(audit_head)
+
+        self.audit_table = QTableWidget(0, 6)
+        self.audit_table.setHorizontalHeaderLabels(["时间", "工具", "权限", "决定", "结果", "耗时"])
+        self.audit_table.verticalHeader().setVisible(False)
+        self.audit_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.audit_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.audit_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        lay.addWidget(self.audit_table, 2)
+        self.refresh()
+
+    def refresh(self):
+        try:
+            from core import mcp_client
+            status = mcp_client.get_manager().status()
+        except Exception:
+            status = {}
+        data = capabilities.scan(mcp_status=status)
+        self._items = data.get("items", [])
+        self.table.setRowCount(0)
+        for item in self._items:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            kind = item.get("kind", "")
+            perm = "写入" if item.get("allow_write") else (
+                "只读" if kind == "mcp" else
+                ("执行" if kind == "plugin" else "读取"))
+            status_text = "启用" if item.get("enabled") else "停用"
+            if kind == "plugin" and not item.get("compatible", True):
+                status_text = "不兼容"
+            desc = item.get("description") or item.get("title") or ""
+            if item.get("schedule"):
+                sched = item["schedule"]
+                desc = f"{desc}（{sched.get('type')} {sched.get('at') or sched.get('every_minutes') or ''}）"
+            cells = [self.TYPE_LABELS.get(kind, kind), item.get("name", ""),
+                     str(desc)[:60], perm, status_text, str(item.get("error") or "")[:60]]
+            for col, text in enumerate(cells):
+                cell = QTableWidgetItem(text)
+                if col == 4:
+                    cell.setForeground(QColor("#1f7a55") if item.get("enabled")
+                                       else QColor("#a35b00"))
+                self.table.setItem(row, col, cell)
+        counts = data.get("counts", {})
+        self.mode_label.setText(
+            f"MCP {counts.get('mcp', 0)} · 技能 {counts.get('skill', 0)} · "
+            f"配方 {counts.get('recipe', 0)} · 插件 {counts.get('plugin', 0)}")
+        self._refresh_audit()
+
+    def _refresh_audit(self):
+        stats = audit.stats()
+        by = stats.get("by_decision") or {}
+        self.audit_stats.setText(
+            f"共 {stats['total']} 条 · 自动 {by.get('allow', 0)} · "
+            f"确认 {by.get('confirm', 0)} · 拒绝 {by.get('deny', 0)} · "
+            f"未确认执行 {stats['unapproved_executed']}")
+        rows = audit.recent(limit=15)
+        self.audit_table.setRowCount(0)
+        for row_data in rows:
+            row = self.audit_table.rowCount()
+            self.audit_table.insertRow(row)
+            ok = row_data.get("ok")
+            result = "成功" if ok == 1 else ("失败" if ok == 0 else "未执行")
+            cells = [str(row_data.get("ts", ""))[5:16].replace("T", " "),
+                     row_data.get("tool", ""),
+                     permissions.label(row_data.get("permission", "")),
+                     row_data.get("decision", ""),
+                     result, f"{row_data.get('duration_ms') or 0}ms"]
+            for col, text in enumerate(cells):
+                cell = QTableWidgetItem(text)
+                if col == 3 and row_data.get("decision") in ("deny", "missing"):
+                    cell.setForeground(QColor("#b3261e"))
+                self.audit_table.setItem(row, col, cell)
+
+    def _current(self):
+        row = self.table.currentRow()
+        return self._items[row] if 0 <= row < len(self._items) else None
+
+    def toggle(self):
+        item = self._current()
+        if not item:
+            return
+        kind, name = item.get("kind"), item.get("name")
+        if kind == "mcp" and not item.get("configured"):
+            QMessageBox.information(self, "无法启用", "这条是连接错误记录，不是可启停的服务。")
+            return
+        target = not bool(item.get("enabled"))
+        capabilities.set_enabled(kind, name, target)
+        self.refresh()
+
+    def view_skill(self):
+        item = self._current()
+        if not item or item.get("kind") != "skill":
+            QMessageBox.information(self, "提示", "先选中一条技能包。")
+            return
+        data = capabilities.read_skill(item.get("name"))
+        if not data.get("ok"):
+            QMessageBox.warning(self, "读取失败", data.get("error", ""))
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"技能包 · {data['name']}")
+        dlg.resize(520, 460)
+        lay = QVBoxLayout(dlg)
+        view = QTextBrowser()
+        view.setMarkdown(data.get("body") or "")
+        lay.addWidget(view, 1)
+        close = QPushButton("关闭")
+        close.clicked.connect(dlg.accept)
+        lay.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        dlg.exec()
+
+    def open_dir(self):
+        try:
+            os.startfile(CAPABILITIES_DIR)
+        except Exception as e:
+            QMessageBox.warning(self, "打开失败", str(e))
+
+
 # ============ 主窗口 ============
 
 class BaymaxWindow(QMainWindow):
@@ -1068,6 +1293,19 @@ class BaymaxWindow(QMainWindow):
             mcp_client.set_confirm_callback(self._confirm_mcp)
         except Exception:
             pass
+
+        # 权限闸门（P2-1）：写/执行/联网逐次确认；这里注册桌面弹窗
+        self.approval_bridge = ApprovalBridge()
+        self.approval_bridge.ask.connect(self._on_tool_confirm_request)
+        permissions.set_confirm(self._confirm_tool)
+
+        # 定时例程（P2-6）：后台线程检查，主线程弹预览
+        self.routine_bridge = RoutineBridge()
+        self.routine_bridge.preview.connect(self._on_routine_preview)
+        self.routine_runner = routine.RoutineRunner(
+            on_preview=lambda r: self.routine_bridge.preview.emit(r))
+        self._routine_dialogs = []
+        self.routine_runner.start()
 
         self.settings = QSettings("AndyDesk", "Andy")
         voice_enabled = self.settings.value("tts_enabled", voice.speaker.enabled, type=bool)
@@ -1230,6 +1468,9 @@ class BaymaxWindow(QMainWindow):
         self.knowledge_page.changed.connect(self._refresh_all)
         self.tabs.addTab(self.knowledge_page, "知识")
 
+        self.capability_page = CapabilityPage()
+        self.tabs.addTab(self.capability_page, "能力")
+
         lv.addWidget(self.tabs, 1)
 
         done_row = QHBoxLayout()
@@ -1353,6 +1594,7 @@ class BaymaxWindow(QMainWindow):
         self.reminder_page.refresh()
         self.memory_page.refresh()
         self.knowledge_page.refresh()
+        self.capability_page.refresh()
         self._refresh_status()
 
     def _refresh_status(self):
@@ -1479,6 +1721,14 @@ class BaymaxWindow(QMainWindow):
             return "正在写入提醒…"
         if name == "memory_save":
             return "正在记住这条信息…"
+        if name == "web_fetch":
+            return "正在只读打开网页…"
+        if name.startswith("desktop_"):
+            return "正在操作本机…"
+        if name == "routine_run":
+            return "正在准备例程预览…"
+        if name == "skill_read":
+            return "正在读技能包…"
         return "正在执行…"
 
     def _on_agent_event(self, event: dict):
@@ -1489,8 +1739,10 @@ class BaymaxWindow(QMainWindow):
             self._set_activity(self._tool_activity(event.get("name", "")))
         elif kind == "approval_request":
             name = event.get("name", "")
-            self._set_activity("等待你确认外部写入…")
-            self.chat.add_notice(f"需要确认：{name}")
+            level = event.get("level_label") or event.get("permission") or ""
+            if level and level not in ("读取", "read"):
+                self._set_activity(f"等待你确认：{name}（{level}）")
+                self.chat.add_notice(f"需要确认：{name} · {level}")
         elif kind == "tool_result":
             if event.get("ok") is False:
                 self.chat.add_notice(
@@ -1629,6 +1881,34 @@ class BaymaxWindow(QMainWindow):
             voice.speaker.speak(voice.sample_text())
 
     # ---- MCP 写入确认（后台线程 → 主线程）----
+    def _confirm_tool(self, tool: str, level: str, args: dict) -> bool:
+        """权限闸门回调：必须在主线程弹窗，否则 QMessageBox 会崩"""
+        if threading.current_thread() is threading.main_thread():
+            return self._ask_tool_confirm(tool, level, args)
+        event = threading.Event()
+        box = {}
+        self.approval_bridge.ask.emit(tool, level, dict(args or {}), event, box)
+        event.wait(60)
+        return bool(box.get("ok"))
+
+    def _on_tool_confirm_request(self, tool, level, args, event, box):
+        try:
+            box["ok"] = self._ask_tool_confirm(tool, level, args)
+        finally:
+            event.set()
+
+    def _ask_tool_confirm(self, tool: str, level: str, args: dict) -> bool:
+        detail = json.dumps(audit.redact(args or {}), ensure_ascii=False)
+        if len(detail) > 400:
+            detail = detail[:400] + "…"
+        return QMessageBox.question(
+            self, f"权限确认 · {permissions.label(level)}",
+            f"Andy 想执行工具：\n{tool}\n\n权限级别：{permissions.label(level)}\n"
+            f"参数（已脱敏）：{detail}\n\n允许这次执行吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
     def _confirm_mcp(self, server: str, tool: str, args: dict) -> bool:
         if threading.current_thread() is threading.main_thread():
             return self._ask_mcp_confirm(server, tool, args)
@@ -1655,6 +1935,30 @@ class BaymaxWindow(QMainWindow):
             QMessageBox.StandardButton.No,
         ) == QMessageBox.StandardButton.Yes
 
+    def _on_routine_preview(self, result: dict):
+        """例程到点：先弹预览，不朗读、不打断当前对话"""
+        if not result or not result.get("ok"):
+            return
+        if self._worker and self._worker.isRunning():
+            # 正在对话时只放到待办，不叠弹窗
+            self._pending_routines = getattr(self, "_pending_routines", [])
+            self._pending_routines.append(result)
+            return
+        dlg = RoutineDialog(result, self)
+        dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dlg.finished.connect(lambda _code, d=dlg, r=result: self._routine_finished(d, r))
+        self._routine_dialogs.append(dlg)
+        dlg.show()
+
+    def _routine_finished(self, dlg, result):
+        if dlg.taken:
+            self.chat.add_assistant(f"【{result.get('title')}】\n{result.get('text')}")
+            self._refresh_all()
+        try:
+            self._routine_dialogs.remove(dlg)
+        except ValueError:
+            pass
+
     def _on_done(self, res: dict):
         """兼容旧调用：统一走 done 事件收尾。"""
         self._finish_turn(res)
@@ -1679,6 +1983,10 @@ class BaymaxWindow(QMainWindow):
             self._asr_worker.wait(2000)
         if self._worker and self._worker.isRunning():
             self._worker.wait(2000)
+        try:
+            self.routine_runner.stop()
+        except Exception:
+            pass
         voice.speaker.shutdown()
         self.sched.shutdown()
         super().closeEvent(event)

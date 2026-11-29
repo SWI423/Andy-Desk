@@ -11,6 +11,7 @@ from datetime import datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DATA_DIR", f"data/chatflow_{datetime.now():%H%M%S}")
+os.environ["ANDY_APPROVAL_MODE"] = "auto"  # 评测脚本：受信任自动化
 
 TOURNS = [
     "帮我把挑战杯答辩记到学习里，12月20号截止",

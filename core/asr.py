@@ -229,13 +229,10 @@ def status() -> dict:
 
 
 def health_check() -> bool:
-    """依赖和模型目录都在，才认为语音输入可用；不真正打开麦克风。"""
+    """依赖齐全即算模块正常；模型是否下载由 model_available() 单独说明，不混为一谈。"""
     try:
         import importlib.util
-        if not importlib.util.find_spec("vosk"):
-            return False
-        if not importlib.util.find_spec("sounddevice"):
-            return False
-        return model_available()[0]
+        return bool(importlib.util.find_spec("vosk")) and bool(
+            importlib.util.find_spec("sounddevice"))
     except Exception:
         return False

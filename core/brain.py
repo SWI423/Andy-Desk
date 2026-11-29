@@ -5,21 +5,17 @@
 
 import json
 import re
+import time
 from datetime import datetime
 
-from openai import OpenAI
-
-from config import (ZHIPU_API_KEY, ZHIPU_BASE_URL, ZHIPU_CHAT_MODEL,
-                    SESSION_ID, MAX_TOOL_ROUNDS, HISTORY_LIMIT)
+from config import (MAX_TOOL_ROUNDS, HISTORY_LIMIT, SESSION_ID)
 from console import logger
-from core import memory, tools, voice
+from core import memory, tools, voice, audit, llm, permissions
 
 WEEK_TEXT = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 WEEK_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 MONTH_EN = ["January", "February", "March", "April", "May", "June",
             "July", "August", "September", "October", "November", "December"]
-
-_CLIENT = None
 
 
 class TurnCancelled(Exception):
@@ -47,11 +43,9 @@ def _tool_summary(result: dict) -> str:
 
 
 
-def _client() -> OpenAI:
-    global _CLIENT
-    if _CLIENT is None:
-        _CLIENT = OpenAI(api_key=ZHIPU_API_KEY, base_url=ZHIPU_BASE_URL, timeout=90)
-    return _CLIENT
+def _client():
+    """兼容旧调用：拿当前 provider 的 OpenAI 客户端"""
+    return llm.client()
 
 
 def current_time_text() -> str:
@@ -231,6 +225,9 @@ _REMINDER_KW = ["提醒我", "叫我", "别忘了", "定时"]
 _CLOCK_PAT = re.compile(
     r"(\d{1,2}\s*[:：]\s*\d{2}|\d{1,2}\s*[点時时]|[一二三四五六七八九十两]\s*[点時时]|"
     r"半\s*[个小]?时|一刻|整点)")
+_DESKTOP_APP_WORDS = re.compile(
+    r"(记事本|计算器|资源管理器|画图|命令行|浏览器|edge|chrome|vscode|代码编辑器|任务管理器)",
+    re.I)
 
 
 def needs_time_clarify(text: str) -> bool:
@@ -253,7 +250,8 @@ _PROMISE_PAT = re.compile(
     r"|(叫你|喊你)[^。！？]{0,6}(起床|起来)")
 _NEGATIVE_PAT = re.compile(r"不会|没法|不能|做不到|没记|没设|失败")
 _WRITE_TOOLS = {"task_create", "task_update", "task_breakdown",
-                "memory_save", "reminder_create"}
+                "memory_save", "reminder_create",
+                "desktop_open", "desktop_screenshot", "desktop_click"}
 
 
 def force_tool_for(text: str):
@@ -265,6 +263,9 @@ def force_tool_for(text: str):
         return "task_update"
     if any(k in t for k in ("怎么样了", "进展", "到哪了", "完成了没", "做完了没")):
         return "task_list"
+    # 明确说打开某个白名单应用时才锁定；避免把“打开网页”误判成本机应用
+    if any(k in t for k in ("打开", "启动")) and _DESKTOP_APP_WORDS.search(t):
+        return "desktop_open"
     # 建任务不做强制：模型自己排 due/domain 更稳，出错由"假报喜"兜底
     if any(k in t for k in ("过敏", "喜欢", "讨厌", "习惯", "偏好", "我叫", "我的名字")):
         return None
@@ -299,14 +300,21 @@ def _stream_once(messages: list, on_chunk=None, tool_choice="auto",
     """
     if should_stop and should_stop():
         raise TurnCancelled()
-    stream = _client().chat.completions.create(
-        model=ZHIPU_CHAT_MODEL,
+    kwargs = dict(
         messages=messages,
         tools=tools.get_tools(),
         tool_choice=tool_choice,
         stream=True,
         temperature=0.5,
     )
+    try:
+        stream = _client().chat.completions.create(model=llm.model_name(), **kwargs)
+    except Exception as e:
+        llm.note_error(e)
+        # 在线模型连不上时切本地兜底（LLM_FALLBACK=ollama），只重试一次
+        if not llm.switch_to_fallback():
+            raise
+        stream = _client().chat.completions.create(model=llm.model_name(), **kwargs)
     content_parts, calls = [], {}
     for chunk in stream:
         if should_stop and should_stop():
@@ -368,14 +376,21 @@ def _parse_args(raw: str) -> dict:
 # ---------- 主入口 ----------
 
 def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
-               on_event=None, should_stop=None) -> dict:
+               on_event=None, should_stop=None, turn_id: str = "") -> dict:
     """
     Andy对话主入口
     返回 {"reply", "tools_called", "tool_results", "context_meta", "error", "cancelled"}
-    on_event 接收 text_delta/tool_start/tool_result/approval_request/done/error；
+    on_event 接收 text_delta/tool_start/approval_request/tool_result/done/error；
     桌面和 CLI 只消费事件，不再各自解析返回值。
+    turn_id 只用于审计与轨迹关联，可留空。
     """
     text = (user_input or "").strip()
+    user_name = ""
+    try:
+        from core.profile import get_user_name
+        user_name = get_user_name() or ""
+    except Exception:
+        pass
     ctx = {"text": "", "stats": {}}
     if not text:
         reply = "我在，想让我帮你安排点什么？"
@@ -424,6 +439,13 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
     from prompts import build_system_prompt, language_instruction
     lang_note = language_instruction(voice.current_language_mode())
     system_base = build_system_prompt()
+    try:
+        from core import capabilities
+        skill_note = capabilities.skill_catalog()
+        if skill_note:
+            system_base += "\n\n" + skill_note
+    except Exception as e:
+        logger.warning("[brain] 技能包目录加载失败: %s", e)
     if lang_note:
         system_base += "\n\n" + lang_note
     dynamic = "\n\n".join(p for p in [current_time_text(), ctx["text"]] if p)
@@ -473,16 +495,6 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
             args = _parse_args(c["arguments"])
             sig = (name, json.dumps(args, ensure_ascii=False, sort_keys=True))
             _emit(on_event, "tool_start", name=name, args=args)
-            if name.startswith("mcp__"):
-                try:
-                    from core import mcp_client
-                    needs_approval = mcp_client.is_write_tool(name)
-                except Exception:
-                    needs_approval = False
-                if needs_approval:
-                    parts = name.split("__", 2)
-                    _emit(on_event, "approval_request", name=name, args=args,
-                          server=parts[1] if len(parts) > 1 else "")
             if sig in executed:
                 # 模型陷入"再调一次"的循环：不重复执行写操作，把上次结果回给它
                 dup += 1
@@ -495,16 +507,46 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
                 logger.info("[tool] %s 重复调用已跳过", name)
                 _emit(on_event, "tool_result", name=name, ok=True,
                       summary="重复调用，已跳过", error="")
+                audit.record(name, tools.permission_of(name), args, decision="dup",
+                             executed=False, ok=True, turn_id=turn_id, user=user_name,
+                             source="agent")
                 continue
-            result = tools.call_tool(name, args)
+
+            # 权限闸门：read 放行；写/执行/联网按策略确认；拒绝就不执行
+            permission = tools.permission_of(name)
+            _emit(on_event, "approval_request", name=name, args=args,
+                  permission=permission, level_label=permissions.label(permission))
+            gate = permissions.request(name, permission, args, source="agent")
+            started = time.perf_counter()
+            if not gate["allowed"]:
+                result = {"ok": False, "error": f"未执行：{gate['reason']}"}
+                results.append({"name": name, "args": args, "result": result})
+                _emit(on_event, "tool_result", name=name, ok=False,
+                      summary=gate["reason"], error=gate["reason"])
+                audit.record(name, permission, args, decision=gate["decision"],
+                             executed=False, ok=False, error=gate["reason"],
+                             turn_id=turn_id, user=user_name, source="agent")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": c["id"] or f"call_{idx}",
+                    "content": json.dumps(result, ensure_ascii=False),
+                })
+                continue
+
+            result = tools.call_tool(name, args, preapproved=True)
+            elapsed = int((time.perf_counter() - started) * 1000)
             if result.get("ok", True) is not False:
                 executed[sig] = result      # 只缓存成功结果；失败允许重试
             called.append(name)
             results.append({"name": name, "args": args, "result": result})
-            logger.info("[tool] %s %s -> %s", name, args, result.get("ok"))
+            logger.info("[tool] %s %s -> %s（%sms）", name, args, result.get("ok"), elapsed)
             _emit(on_event, "tool_result", name=name,
                   ok=result.get("ok", True) is not False,
                   summary=_tool_summary(result), error=result.get("error", ""))
+            audit.record(name, permission, args, decision=gate["decision"], executed=True,
+                         ok=result.get("ok", True) is not False,
+                         error=result.get("error", ""), duration_ms=elapsed,
+                         turn_id=turn_id, user=user_name, source="agent")
             messages.append({
                 "role": "tool",
                 "tool_call_id": c["id"] or f"call_{idx}",
@@ -614,4 +656,5 @@ ask = ask_baymax
 
 
 def health_check() -> bool:
-    return bool(ZHIPU_API_KEY) and bool(tools.TOOLS)
+    # Key 未填不算模块坏，只算“还没配置”；真正调用时会给出明确报错
+    return llm.health_check() and tools.health_check() and bool(tools.TOOLS)

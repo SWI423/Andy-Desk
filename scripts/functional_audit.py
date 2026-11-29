@@ -42,10 +42,10 @@ def main():
     section("数据层")
     names = {r["name"] for r in db.query(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    check("11 张核心业务表齐全",
+    check("13 张核心业务表齐全",
           {"chat_events", "event_vectors", "semantic_facts", "memory_revisions",
            "session_summary", "tasks", "task_events", "reminders", "user_profile",
-           "knowledge_docs", "knowledge_chunks"} <= names,
+           "knowledge_docs", "knowledge_chunks", "audit_log", "routine_runs"} <= names,
           f"实际 {len(names)} 张")
 
     eid = memory.log_event("user", "级联测试")
@@ -283,6 +283,56 @@ def main():
         called.append(c["name"])
         used.append(c["id"] or f"call_{len(called) - 1}")
     check("工具调用 id 与回填一致", used == ids, f"assistant={ids} tool={used}")
+
+    # ================= 权限与审计（P2-1 / P2-2）=================
+    section("权限与审计")
+    from core import audit, permissions, browser, capabilities, routine
+    permissions.clear_auto()
+    permissions.clear_confirm()
+    r = permissions.request("task_list", "read", {})
+    check("读取类默认放行", r["allowed"] and r["decision"] == "allow", r["reason"])
+    r = permissions.request("task_create", "write_local", {})
+    check("无确认通道时写入被拒", (not r["allowed"]) and r["decision"] == "missing",
+          r["decision"])
+    permissions.set_confirm(lambda tool, level, args: True)
+    r = permissions.request("task_create", "write_local", {"title": "x"})
+    check("用户确认后可写", r["allowed"] and r["decision"] == "confirm")
+    permissions.set_confirm(lambda tool, level, args: False)
+    r = permissions.request("desktop_open", "execute", {"app": "notepad"})
+    check("用户拒绝后不执行", (not r["allowed"]) and r["decision"] == "deny")
+    permissions.clear_confirm()
+    r = permissions.request("pay", "account", {})
+    check("账号类默认拒绝", (not r["allowed"]) and r["decision"] == "deny")
+    audit.record("pay_tool", "account", {"api_key": "sk-secret", "note": "x"},
+                 decision="deny", executed=False, ok=False, error="拒绝")
+    last = audit.recent(limit=5, tool="pay_tool")[0]
+    check("审计不落密钥明文", "sk-secret" not in (last.get("args_digest") or "")
+          and "****" in (last.get("args_digest") or ""))
+    st = audit.stats()
+    check("未确认执行次数为 0", st["unapproved_executed"] == 0, str(st))
+
+    # ================= 只读边界（P2-3 / P2-4 / P3-2 / P2-6）=================
+    section("执行边界")
+    check("白名单外域名被拒", browser.check_url("https://example.com/x")["ok"] is False)
+    check("白名单内域名放行",
+          browser.check_url("https://docs.python.org/3/")["ok"] is True)
+    check("非 http 协议被拒", browser.check_url("file:///C:/Windows/win.ini")["ok"] is False)
+    check("本机内网被拒", browser._is_private_host("127.0.0.1") is True)
+    from core import desktop_ops
+    check("任意命令不在应用白名单",
+          desktop_ops.open_app("powershell -c calc")["ok"] is False)
+    wins = desktop_ops.list_windows(limit=5)
+    check("窗口列表可读", wins.get("ok") is True, f"count={wins.get('count')}")
+    caps = capabilities.scan()
+    check("能力目录四类可扫描", set(caps["counts"]) == {"mcp", "skill", "recipe", "plugin"},
+          str(caps["counts"]))
+    check("技能读取拒绝目录穿越",
+          capabilities.read_skill("../../etc/passwd")["ok"] is False)
+    check("安静时段识别", routine.in_quiet(datetime(2026, 1, 1, 23, 30))
+          and not routine.in_quiet(datetime(2026, 1, 1, 12, 0)))
+    rec = capabilities.recipe("morning_brief")
+    check("默认配方可加载", bool(rec) and rec.get("build") == "overview",
+          str(rec and rec.get("name")))
 
     # ================= 汇总 =================
     total = len(RESULTS)

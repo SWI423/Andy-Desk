@@ -76,6 +76,7 @@ class AgentRuntime:
                 on_event=emit,
                 should_stop=stop_requested,
                 session_id=self.session_id or brain.SESSION_ID,
+                turn_id=turn_id,
             )
         except Exception as e:
             logger.error("[runtime] 对话运行失败: %s", e)

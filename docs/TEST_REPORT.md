@@ -1,6 +1,6 @@
 # Andy 功能测试与修复报告
 
-> 测试日期：2026-11-25 初版 · 2026-11-29 追加 Phase 0/Phase 1 验证 · 被测版本：MVP + 质量加固 + 个人大脑（提交见 `git log -1`）
+> 测试日期：2026-11-25 初版 · 2026-11-29 追加 Phase 0/1/2/3 验证 · 被测版本：MVP + 质量加固 + 个人大脑 + 受控执行 + 打包（提交见 `git log -1`）
 > 环境：Windows 11 / conda `baymax` / Python 3.10.21；对话 `glm-4-flash`；向量 `embedding-3`（2048 维）
 > 原则：每个结论都有脚本输出或数据库状态做证据；测试全部使用独立库，不污染正式 `data/baymax.db`
 
@@ -8,9 +8,9 @@
 
 ## 一、一句话结论
 
-主链路已经可用：**离线功能审计 50/50、单元测试 106 项全过、真实模型任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟 PASS、11 项自检（配好 `.env` 与 ASR 模型时全 OK）**。本轮另加 MCP 7 项、语音与语种解绑 15 项、基本问答校准 16 项、语音输入 ASR 7 项、运行时事件协议 4 项、Phase 1 记忆/知识/复盘 11 项专项测试，均通过。
+主链路已经可用：**离线功能审计 67/67、单元测试 192 项全过、真实模型任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟 PASS、17 项自检全 OK、打包冒烟 10/10**。测试构成：MCP 7、语音与语种 15、基本问答 16、ASR 7、运行时事件 4、Phase 1 11、Phase 2 58（权限 11 / 审计 8 / 浏览器 12 / 桌面 9 / 例程 18）、Phase 3 28（能力 12 / 路径 7 / 模型 9）。
 
-Phase 1 新增验收：五类记忆块 5 项、知识空间 5 项、周复盘 1 项；`memory_blocks_eval.py` 三类跨时间/冲突/跨文档用例 **3/3 PASS**；PDF/DOCX/MD 导入均实测通过。
+Phase 2 验收：读放行、写与执行确认、拒绝不执行、账号默认拒绝、无确认通道拒绝、审计脱敏与 `unapproved_executed=0`、浏览器白名单/内网/重定向、桌面 9 应用白名单、四 provider 与一次性兜底、三类例程与跨午夜安静时段。Phase 3 验收：路径解耦与只复制不删除的旧数据迁移、能力目录四插槽与目录穿越拦截、能力页/例程预览/向导三张截图、`dist/Andy/Andy.exe` 189.6 MB 冒烟 10/10（8.3 秒自检退出）。
 
 本轮共修掉 **23 个真实缺陷**，其中 4 个属于“用户以为办好了、系统其实没办”的严重问题；记忆检索从 **R@1 70% 提升到 100%**，top3 噪声从 **0.70 降到 0.10**。修复过程中自己引入过 2 个回归（提醒查询被误判、建任务被强制调用导致截止时间丢失），都已在交付前修掉并纳入回归用例。另完成 **stdio MCP 客户端框架**、**TTS 语音播报**，以及**语种与音色分离设置**，验证见第三节 F。
 
@@ -20,8 +20,17 @@ Phase 1 新增验收：五类记忆块 5 项、知识空间 5 项、周复盘 1 
 
 | 测试 | 脚本 | 覆盖内容 | 结果 |
 |---|---|---|---|
-| 离线功能审计 | `scripts/functional_audit.py` | 12 张表与级联删除、任务增删改查/排序/拆解、事实蒸馏、上下文预算、工具契约、调度补发、时间拦截、JSON 解析、tool_call id 对齐，共 50 项 | **50/50 PASS** |
-| 单元测试 | `pytest tests -q` | 原有 23 项 + 本轮 23 项回归 + MCP 7 项 + 语音与语种解绑 15 项 + 基本问答 16 项 + ASR 7 项 + 运行时事件 4 项 + Phase 1 记忆/知识/复盘 11 项 | **106 passed** |
+| 离线功能审计 | `scripts/functional_audit.py` | 13 张表与级联删除、任务增删改查/排序/拆解、事实蒸馏、上下文预算、工具契约、调度补发、时间拦截、JSON 解析、tool_call id 对齐，新增“权限与审计”7 项与“执行边界”10 项，共 67 项 | **67/67 PASS** |
+| 单元测试 | `pytest tests -q` | 存量 106 项 + Phase 2 权限 11 / 审计 8 / 浏览器 12 / 桌面 9 / 例程 18 + Phase 3 能力 12 / 路径 7 / 模型 9 | **192 passed** |
+| Phase 2 权限闸门 | `tests/test_permissions.py` | 五级策略解析、读放行、写/执行/联网确认、拒绝不执行、账号默认拒绝、无通道 `missing`、`policy` 覆盖、`set_auto`/`clear`、summary | **11/11 PASS** |
+| Phase 2 审计 | `tests/test_audit.py` | 密钥打码、单值/整条截断、`args_fingerprint`、`record/recent/stats/clear`、`unapproved_executed=0`、`DELETE` 返回受影响行数 | **8/8 PASS** |
+| Phase 2 只读浏览 | `tests/test_browser.py` | 白名单/子域仿冒/协议/内网/回环、`file://` 拒绝、重定向逐跳复核、正文抽取、查询段落【】高亮、日志落盘 | **12/12 PASS** |
+| Phase 2 桌面边界 | `tests/test_desktop_ops.py` | 9 应用白名单、带参数注入拒绝、窗口列表、截图落 `logs/`、无 `uiautomation` 时明确不可用 | **9/9 PASS** |
+| Phase 2 例程 | `tests/test_routine.py` | 跨午夜安静时段、`daily/interval` 到点、三类预览（无压力/无面试验证 skip）、当天去重、后台线程启停 | **18/18 PASS** |
+| Phase 3 能力目录 | `tests/test_capabilities.py` | 四插槽与播种、`state` 启停、技能目录注入上限、`read_skill` 目录穿越拦截、插件 `api_version` 不兼容即禁用 | **12/12 PASS** |
+| Phase 3 路径解耦 | `tests/test_paths.py` | `APP_DIR`/`USER_DATA_DIR` 分离、`ANDY_HOME` 覆盖、旧数据只复制不删除、目录创建 | **7/7 PASS** |
+| Phase 3 模型层 | `tests/test_llm.py` | 四 provider 解析、本地 provider 免 Key、`switch_to_fallback` 只切一次、客户端复用、`ping` 缺 Key 报错、结构自检 | **9/9 PASS** |
+| 打包冒烟 | `scripts/smoke_package.py` | 产物存在与体积、`--selftest` 退出码/耗时、临时 `ANDY_HOME` 下 DB/日志/截图/能力目录、未写回 exe 目录、17 次 `: OK` | **10/10 PASS**，189.6 MB，8.3 秒 |
 | 记忆评测 | `scripts/memory_eval.py` | 24 条带时间戳语料 + 8 条噪声 + 10 个换说法问句；对比关键词/向量/混合三路，统计 R@1、R@3、MRR、噪声、耗时 | **混合 R@1 100%、R@3 100%、MRR 1.00、噪声 0.10** |
 | 记忆扩展复核 | `scripts/eval_memory.py --variant hybrid` | 另一套 39 条语料 + 15 个概括式/指代式问句，防止只在 10 问句上“刷分” | **hit@1 100%、hit@3 100%、MRR 1.00** |
 | 任务评测 | `scripts/task_eval.py` | 18 个真实模型场景、19 个断言：建任务/相对日期/查询/完成/开始/进度/拆解/提醒/每日提醒/重复/别名/偏好/身份/过去时间/一句话两件事 | **19/19 PASS** |
@@ -144,14 +153,37 @@ Phase 1 新增验收：五类记忆块 5 项、知识空间 5 项、周复盘 1 
 | 真实播放 | pygame 在真实声卡初始化 `mixer (44100, -16, 2)`，能加载并播放 mp3 | PASS |
 | SAPI 可用 | 系统识别到 `Microsoft Huihui Desktop - Chinese (Simplified)`；英文文本按 `en` 选声音 | PASS |
 
+### G. Phase 2/3 新发现并修掉的问题（2026-11-29）
+
+| 问题 | 现象 | 根因 | 处理 |
+|---|---|---|---|
+| `db.execute` 返回值错 | `audit.clear(older_than_days=30)` 实际只删 1 行却返回 2 | SQLite 的 `lastrowid` 在 DELETE 后仍保留上一次 INSERT 的 rowid，代码无条件 `lastrowid or rowcount` | 按语句首词判断：`INSERT/REPLACE` 返回 `lastrowid`，其余返回 `rowcount` |
+| 打包后导入 sqlite 失败 | `ImportError: DLL load failed while importing _sqlite3` | conda 把 `sqlite3.dll` 放在 `Library\bin`，PyInstaller 默认不收 | spec 显式收集 `sys.base_prefix\Library\bin\*.dll` |
+| 打包后启动无响应、无日志 | 进程 90 秒不退出，trace 只有 `<no Python frame>` | 缺 `libssl-3-x64.dll`/`libcrypto-3-x64.dll`，导入 openai/httpx 时弹 Windows“缺少 DLL”模态框 | 同上，全量收集 `Library\bin` 68 个 DLL（18.4 MB） |
+| 健康检查语义错 | 干净环境里“对话核心”“模型层”“语音输入”判 FAIL，但模块其实完好 | 把“没配 Key/没下模型”当成“模块坏了” | `llm.health_check` 改结构自检；`brain` 改为组合检查；`asr.health_check` 只查依赖，模型状态单列一行；同步改测试 `test_health_check_is_structural` |
+| 测试被权限门拦 | 4 个存量测试失败：`fake_ask` 签名缺 `turn_id`、lambda 不收 `preapproved`、无确认通道导致写入被拒 | 新闸门按设计生效，测试仍在旧假设下 | 新增 `tests/conftest.py` 设 `ANDY_APPROVAL_MODE=auto` 并 autouse `permissions.set_auto("pytest")`；同步改两个假回调签名 |
+| 评测脚本被权限门拦 | `task_eval`/`chat_flow`/`check_multi_tool` 直接调 `ask_baymax` 会写库 | 同上 | 三个脚本导入前设 `ANDY_APPROVAL_MODE=auto`，审计记 `decision=auto` |
+| 自检误报模型不配 | 打包环境无 Key 时“模型配置”一行缺失 | `main.health_report()` 未区分“结构”与“配置” | 增加“模型配置”“语音输入模型”两行明细 |
+| 审计统计口径 | `stats()["failed"]` 与直觉不符 | 只统计“执行了但失败”（`executed=1 AND ok=0`），语义正确 | 保留实现，改测试补一条“执行了但失败”的记录 |
+| 向导截图泄露 Key 长度 | 首版截图虽打码但能看出长度 | 脚本未清空输入框 | `shots_phase23.py` 里 `api_key.clear()` 并设占位符后重生成 |
+| 表数量文案错 | 曾写成 14 张并列出不存在的 `mcp_servers` | 凭印象改文档 | 查 `CREATE TABLE` 实为 13 张，改回并加入 `audit_log`、`routine_runs` |
+
+另外两条属于“环境/模型波动”，不是代码缺陷，但记录在此：
+- `task_eval.py` 首次跑 18/19（“明天要交周报”`due_at=None`）。同一句隔离复测 2 次均正确传入 `2026-11-30`，再跑全量 19/19，判定为 `glm-4-flash` 偶发漏填。
+- 截图问候语为英文，追到 `desktop/main_window.py` 从 QSettings 恢复了用户此前保存的 `en-US`，属既有用户设置，本轮未改。
+
 ---
 
 ## 四、修复前后对比
 
 | 指标 | 修复前 | 修复后 |
 |---|---|---|
-| 离线功能审计 | 40/50 | **50/50** |
-| 单元测试 | 23 项 | **106 项全过**（含 MCP 7、语音与语种解绑 15、基本问答 16、ASR 7、运行时事件 4、Phase 1 11） |
+| 离线功能审计 | 40/50 | **67/67** |
+| 单元测试 | 23 项 | **192 项全过**（Phase 2 58 + Phase 3 28 + 存量 106） |
+| 窗口自检 | — | **17 项全 OK** |
+| 打包冒烟 | 未打包 | **10/10 PASS**，189.6 MB，8.3 秒自检退出 |
+| Phase 2 受控执行 | 未实现 | 权限 11 / 审计 8 / 浏览器 12 / 桌面 9 / 例程 18 **全过**，`unapproved_executed=0` |
+| Phase 3 打包与扩展 | 未实现 | 能力 12 / 路径 7 / 模型 9 **全过**；三张验收截图已生成 |
 | Phase 1 个人大脑 | 未实现 | **记忆块/知识空间/复盘 11 项单测通过；跨时间/冲突/跨文档评测 3/3 PASS** |
 | MCP / 语音与语种 / 基本问答 | 未实现 | **MCP 7/7、语音与语种 15/15、基本问答 16/16 通过**；6 个音色真实合成成功；语种与音色互不覆盖 |
 | 记忆混合 R@1 | 70% | **100%** |
@@ -179,6 +211,10 @@ Phase 1 新增验收：五类记忆块 5 项、知识空间 5 项、周复盘 1 
 12. **知识检索是关键词打分，不是向量检索**：同义改写（“索引” vs “B+ 树”）召回不到；文档多了以后检索会线性变慢。当前没有 rerank、没有 OCR，扫描版 PDF 抽不到文字会明确报错。
 13. **知识来源只到片段级**：`[文档#片段]` 能回到第几段，但没有页码/字符偏移；同名文档会出现同名 citation，需要靠片段内容区分。
 14. **记忆块归类是规则映射**：未知 predicate 默认 `human`；用户手动改块后不会被自动改回，但自动抽取仍可能把临时事件归到稳定块。面板可纠正，暂未做模型分类。
+15. **打包产物没在干净机器上验证**：`scripts/smoke_package.py` 用的是本机（已装 conda、已装 VC 运行库）；没在“从未装过 Python”的 Windows 上跑过，不能保证不缺运行库、不触发 SmartScreen 之外的兼容问题。包也没有代码签名。
+16. **浏览器只读不执行 JS**：SPA/需登录页面只能拿到骨架 HTML；截图依赖本机 Edge/Chrome 的 headless 模式，没装浏览器就明确报错。真实联网抓取只做了离线单测（白名单/内网/重定向），没有跑过真实站点。
+17. **`desktop_click` 当前不可用**：`uiautomation` 未安装，工具会明确返回“不可用”，不会退化成按坐标点击。窗口置顶与截图可用。
+18. **权限确认会打断多步写操作**：一次对话里连续写多个任务会逐个弹确认；`auto` 模式可避免，但那条路径没有人工把关，只适合受信任脚本。
 
 ---
 
@@ -196,12 +232,19 @@ D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\memory_blocks_eval.py
 D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\weekly_review.py
 D:\prgramf\Anaconda3\envs\baymax\python.exe main.py --selftest
 D:\prgramf\Anaconda3\envs\baymax\python.exe -m pytest tests\test_basic_answers.py tests\test_mcp.py tests\test_voice.py -q
+D:\prgramf\Anaconda3\envs\baymax\python.exe -m pytest tests\test_permissions.py tests\test_audit.py tests\test_browser.py tests\test_desktop_ops.py tests\test_routine.py -q
+D:\prgramf\Anaconda3\envs\baymax\python.exe -m pytest tests\test_capabilities.py tests\test_paths.py tests\test_llm.py -q
+D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\shots_phase23.py
+pwsh packaging\build.ps1
+D:\prgramf\Anaconda3\envs\baymax\python.exe scripts\smoke_package.py
 ```
 
-预期：106 passed / 50 通过 / R@1 100% / 19 通过 / 4 通过 / PASS / Phase 1 评测 3/3 / 周报生成 / 11 项检查（配好 `.env` 与 ASR 模型时全 OK）；MCP 7 + 语音与语种解绑 15 + 基本问答 16 + ASR 7 + 运行时事件 4 + Phase 1 11 通过。
+预期：192 passed / 67 通过 / R@1 100% / 19 通过 / 4 通过 / PASS / Phase 1 评测 3/3 / 周报生成 / 17 项全 OK；权限 11 + 审计 8 + 浏览器 12 + 桌面 9 + 例程 18 + 能力 12 + 路径 7 + 模型 9 全过；三张截图生成；打包约 3 分钟；冒烟 10/10。
 
 ---
 
 ## 七、结论
 
-这轮之后，Andy 在“记忆能不能想起来”“说了的事有没有真的写进去”“任务和提醒状态对不对”这三件核心事情上，比上一版可靠了一个档位；同时补上了“接外部工具”“把整段回复读出来”“离线语音输入”和“回复语种与朗读音色分别控制”四块扩展能力。剩下的主要是真实使用中的长尾表达、长时间挂机、多用户、远程 MCP、真人麦克风识别与跨语言朗读音质，不影响现在单机试用。
+这轮之后，Andy 在“记忆能不能想起来”“说了的事有没有真的写进去”“任务和提醒状态对不对”这三件核心事情上，比上一版可靠了一个档位；同时补上了“接外部工具”“把整段回复读出来”“离线语音输入”和“回复语种与朗读音色分别控制”四块扩展能力。
+
+Phase 2/3 又把“模型动手有没有人把关”和“换台电脑能不能跑”补上：所有写/执行/联网过同一道五级闸门并留脱敏审计，浏览器只读白名单、桌面只开固定应用，三类例程先预览再进对话；程序目录与用户数据解耦，能力目录可插拔，`dist/Andy` 可整目录拷走。剩下最要紧的一条是**打包产物还没在干净机器上验收**，以及长尾表达、长时间挂机、多用户、远程 MCP、真人麦克风识别与跨语言朗读音质，这些不影响现在单机试用。

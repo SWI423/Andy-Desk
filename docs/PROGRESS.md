@@ -7,7 +7,8 @@
 
 ## 一、当前结论
 
-**MVP 功能已经齐全，本轮把“能不能真的用”补上了：功能审计 50/50、单测 106 项全过、真实模型任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟通过、11 项自检（配好 `.env` 与 ASR 模型时全 OK）。**
+**Phase 2、Phase 3 全部落地：五级权限闸门 + 脱敏审计、只读浏览器、桌面有限操作、四 provider 模型层与兜底、三类定时例程、路径解耦、能力目录与能力页、首次向导、PyInstaller onedir 打包。**
+当前基线：**单测 192 项全过、离线功能审计 67/67、任务评测 19/19、11 轮多轮对话 4/4、GUI 冒烟 PASS、17 模块自检全 OK、打包冒烟 10/10（189.6 MB，8.3 秒退出）**。
 
 Phase 0 的运行时骨架和 Phase 1 的个人大脑也已完成：五类记忆块、改值历史、记忆面板、四个知识空间、三类检索评测、一页周复盘都已落地并验证。
 
@@ -15,7 +16,7 @@ Phase 0 的运行时骨架和 Phase 1 的个人大脑也已完成：五类记忆
 
 本轮还补了四块扩展能力：**stdio MCP 客户端**（配置化接外部工具，带读写权限门）、**TTS 整段语音播报**（edge-tts 为主、Windows SAPI 兜底）、**语种/音色分离设置**（六套音色，回复语种七档单独选，朗读音色默认跟随语种、也可单独指定；选英文语种后中文提问也用英文回答）和**离线语音输入**（Vosk 中文小模型 + sounddevice，说完转文字进输入框，不自动发送）。
 
-需要说清楚的边界：主评测是 10 个问句、24 条合成语料，扩展复核是 15 个问句、39 条语料（两套都满分）；仍不等于真实聊天永远不错。长时间挂机、关机提醒、多用户、远程 MCP 仍未验证/未实现；ASR 用中文合成音验证了模型与识别链路，但还没用真人麦克风做端到端复测。
+需要说清楚的边界：主评测是 10 个问句、24 条合成语料，扩展复核是 15 个问句、39 条语料（两套都满分）；仍不等于真实聊天永远不错。长时间挂机、关机提醒、多用户、远程 MCP 仍未验证/未实现；ASR 用中文合成音验证了模型与识别链路，但还没用真人麦克风做端到端复测。打包只在当前这台 Windows 上冒烟，没在无 Python 的干净机器验证；浏览器是正则抽正文、不执行 JS；`desktop_click` 未装 `uiautomation` 时明确不可用。
 
 ---
 
@@ -26,6 +27,8 @@ Phase 0 的运行时骨架和 Phase 1 的个人大脑也已完成：五类记忆
 | MVP | M1-M12（14 项） | 🟢 功能就绪，可试用 | 100%（14/14） |
 | 质量加固 Q1 | 测试体系 + 缺陷修复 + 记忆/任务可靠性 | 🟢 本轮完成 | 100% |
 | V1.0 | S1-S7 | 🟡 部分完成（S1 MCP、S3 TTS） | 29%（2/7） |
+| Phase 2 | P2-1～P2-6 权限/审计/浏览/桌面/模型/例程 | 🟢 完成并验证 | 100%（6/6） |
+| Phase 3 | P3-1～P3-6 路径/能力目录/能力页/打包/向导/冒烟 | 🟢 完成并验证（干净机器未验） | 100%（6/6） |
 | V2.0 | C1-C4 | ⚪ 未开始 | 0% |
 
 ---
@@ -130,6 +133,37 @@ python scripts\chat_flow.py          # 11 轮连续对话
 
 **边界**：知识检索目前是本地关键词打分，不调 embedding（离线可用、零延迟成本，但跨句同义改写召回弱）；记忆块按 predicate 规则归类，未知 predicate 默认 `human`，需要时可在面板手动改。
 
+### 5.4 Phase 2 受控执行（2026-11-29）
+
+先解决“模型能不能动手”而不是“动手多不多”：所有写、执行、联网动作都要经过同一个闸门，并且留痕。
+
+- **权限分级（P2-1）**：`core/permissions.py` 定义 `read/write_local/execute/network/account` 五级；默认 `read=allow、write_local=confirm、execute=confirm、network=confirm、account=deny`，可用 `PERMISSION_POLICY=execute=allow,...` 覆盖。`request()` 只判定不写库，返回 `allow/confirm/deny/auto/missing`；没有确认通道时 `missing` 并拒绝执行。`APPROVAL_MODE=ask|auto` 区分“真人确认”和“受信任自动化”。
+- **审计（P2-2）**：新表 `audit_log`，字段含 `ts/turn_id/user/source/tool/permission/args_digest/decision/executed/ok/error/duration_ms`。`redact()` 把 `api_key/token/secret/password/authorization/cookie/session/credential` 打码为 `****`，单值截 120 字、整条截 500 字；`stats()` 的 `unapproved_executed` 专门检查“拒绝却执行了”的脏数据，当前恒为 0。
+- **只读浏览器（P2-3）**：`core/browser.py` 默认白名单 9 个域名；`check_url` 校验协议、域名后缀、DNS 解析后的私有/回环地址；`_http_get` 手动跟最多 3 次重定向且每跳重新过白名单；正文用正则去脚本样式、按块换行、压重复行；有查询词时按段落覆盖度挑选并用【】高亮；截图调用本机 Edge/Chrome 的 `--headless=new`，找不到就明确报错。每次读取写 `logs/browser.jsonl`。
+- **桌面有限操作（P2-4）**：`core/desktop_ops.py` 只允许 9 个固定应用（notepad/calculator/explorer/paint/cmd/edge/chrome/vscode/taskmgr），用 `shutil.which` + Program Files 兜底，`Popen` 不走 shell；窗口列表用 `EnumWindows` 只读标题；截图用 `ImageGrab` 存 `logs/desktop_*.png`；`focus_window` 只置顶；`click_control` 必须窗口标题 + 控件名，依赖 `uiautomation`，没装返回“不可用”，**不按坐标兜底**。
+- **模型层（P2-5）**：`core/llm.py` 支持 `zhipu/openai/ollama/lmstudio` 四种 OpenAI 兼容 provider；本地 provider 只需 base_url，不要 Key；`client()` 复用连接；`switch_to_fallback()` 只在首次失败时切一次并标记 `degraded`；`brain._stream_once` 调模型失败时切兜底再试一次。
+- **定时例程（P2-6）**：`core/routine.py` 从 `capabilities/recipes/*.yaml` 读配方；`parse_quiet("23:00-07:30")` 支持跨午夜；`due_now` 支持 `daily at + limit_minutes` 与 `interval every_minutes start-end`；`build()` 三类：概览、24 小时内截止（没压力就 skip）、3 天内面试（没有就 skip）；`run()` 遵守安静时段与当天去重并写 `routine_runs`；`RoutineRunner` 每 60 秒检查，桌面先弹 `RoutineDialog` 预览，点“收下”才进对话。
+- **接入**：17 个工具全部登记 `TOOL_PERMISSIONS`；`brain.run_calls` 顺序为 `tool_start → 重复调用判定 → approval_request → permissions.request() → 执行/拒绝 → 审计`；`desktop/main_window.py` 增加“能力”页、权限确认弹窗、例程预览、`ApprovalBridge`/`RoutineBridge`，后台线程的确认经信号回主线程。
+
+验证：`pytest tests -q` **192 passed**（Phase 2 新增权限 11、审计 8、浏览器 12、桌面 9、例程 18 项）；`functional_audit.py` **67/67**；`task_eval.py` 19/19（首次跑有 1 次模型没填 `due_at`，隔离复测 2/2、二次全量 19/19）；`chat_flow.py` 4/4；`smoke_gui.py` PASS。
+
+**边界**：确认弹窗会打断多步写操作，连续写要在“安全”和“顺滑”之间取舍；浏览器是正则抽正文、不执行 JS；`desktop_click` 未安装 `uiautomation` 时不可用；账号级能力只留了拒绝位，没有真实支付/登录工具。
+
+### 5.5 Phase 3 打包与扩展（2026-11-29）
+
+把“换台电脑还能不能用、加能力要不要重新打包”补上。
+
+- **路径解耦（P3-1）**：`config.py` 区分 `APP_DIR`（源码=仓库根，打包=exe 目录）与 `USER_DATA_DIR`（`ANDY_HOME` 或打包时 `%LOCALAPPDATA%\Andy`，源码时仍是仓库根）；先读程序目录 `.env`，再读用户目录 `.env` 且覆盖；`migrate_legacy_data()` 只复制不删除，已有同名文件跳过；`paths_report()` 供启动日志与向导展示。
+- **能力目录（P3-2）**：`USER_DATA_DIR/capabilities/{mcp,skills,recipes,plugins}`；首次播种 3 个配方、示例技能“复习冲刺”、示例插件 `example_plugin`；启停写 `capabilities_state.json`；`skill_catalog()` 只注入一行式目录（≤12 条/900 字），`read_skill()` 校验名字并限制 realpath 在 skills 根内；插件只校验 `api_version==1`，不兼容标错误并禁用，不执行代码。
+- **能力页（P3-3）**：表格列出类型/名称/说明/权限/状态/错误，支持启用禁用、读技能、打开目录；下方显示最近 15 条审计与 `total/auto/confirm/deny/未确认执行` 计数。
+- **打包（P3-4）**：`packaging/andy.spec`（onedir、windowed）+ `packaging/build.ps1`；关键修复是 conda 的 `Library\bin\*.dll` 必须一起收：缺 `sqlite3.dll` 会 `DLL load failed while importing _sqlite3`，缺 `libssl-3-x64.dll`/`libcrypto-3-x64.dll` 会卡在 Windows“缺少 DLL”对话框、表现为启动无响应且没有日志。
+- **首次向导（P3-5）**：`desktop/wizard.py` 三步（provider/base_url/model/api_key + 测试连接 → 数据目录展示与打开 → 麦克风检测/扬声器试听）；`save_env()` 合并写入 `USER_DATA_DIR/.env` 并保留已有键；`needs_setup()` 判断缺 Key 或无用户名；`--setup` 走同一向导，`--selftest` 不弹。
+- **打包冒烟（P3-6）**：`scripts/smoke_package.py` 用临时 `ANDY_HOME` 启动 `Andy.exe --selftest`，核对数据库/日志/截图/能力目录都落在临时目录、没有写回 exe 目录、日志里 17 个模块全 OK。
+
+验证：`pytest` 新增能力 12、路径 7、模型 9 项（合计 192）；`scripts/smoke_package.py` **10/10 PASS**，产物 **189.6 MB**、自检 **8.3 秒**退出；`main.py --selftest` 17 项全 OK；能力页/例程预览/向导截图已生成到 `docs/images/`。
+
+**边界**：打包只在当前 Windows 机器冒烟，**没在“从未装 Python”的干净机器验证**；包未签名；Vosk 模型不随包分发；`desktop_click` 仍需额外装 `uiautomation`。
+
 ### 7. MCP 客户端框架
 
 以前接一个外部能力就要改 `core/tools.py` 再重启；现在加服务只改配置：
@@ -174,8 +208,8 @@ python scripts\chat_flow.py          # 11 轮连续对话
 
 | 指标 | 上轮 | 本轮 | 说明 |
 |---|---|---|---|
-| 离线功能审计 | 40/50 | **50/50** | 12 张表（含知识/版本）、任务、提醒、工具、上下文、调度 |
-| 单元测试 | 23 | **106 passed** | 新增 23 项回归 + MCP 7 项 + 语音与语种解绑 15 项 + 基本问答 16 项 + ASR 7 项 + 运行时事件 4 项 + Phase 1 记忆/知识/复盘 11 项 |
+| 离线功能审计 | 50/50 | **67/67** | 13 张表、任务、提醒、工具，新增“权限与审计”7 项、“执行边界”10 项 |
+| 单元测试 | 106 | **192 passed** | 新增 Phase 2：权限 11、审计 8、浏览器 12、桌面 9、例程 18；Phase 3：能力 12、路径 7、模型 9 |
 | 记忆混合 R@1 | 70% | **100%** | 第一条就命中的比例 |
 | 记忆 R@3 | 100% | **100%** | 前三条内命中 |
 | 记忆 MRR | 0.85 | **1.00** | 命中位置越靠前越接近 1 |
@@ -184,7 +218,16 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | 任务评测 | 19/19 | **19/19** | 18 场景，真调模型 |
 | 多轮流程 | 有 2 处失败 | **4/4** | 11 轮连续对话 |
 | GUI 冒烟 | PASS | **PASS** | 建任务→问答→提醒浮层→截图 |
-| 窗口自检 | 7 项 OK | **11 项检查** | 10 个模块 + 模型配置；缺 `.env` 时仅对话核心/模型配置 FAIL，缺 ASR 模型时语音输入 FAIL |
+| 窗口自检 | 11 项检查 | **17 项检查全 OK** | 17 个模块；`llm.health_check` 改为结构自检（认 provider、base_url/model 非空），Key 状态另由“模型配置”一行说明 |
+| 打包冒烟 | — | **10/10 PASS** | `dist/Andy/Andy.exe` 189.6 MB、onedir、8.3 秒自检退出、数据全落 `ANDY_HOME`、未写回 exe 目录 |
+| 权限闸门 | — | **11/11 PASS** | 读放行、写/执行确认、拒绝不执行、账号默认拒绝、无通道 `missing`、policy 覆盖、summary |
+| 审计脱敏 | — | **8/8 PASS** | 密钥打码、长值截断、`recent/stats/clear`、`unapproved_executed=0`、`DELETE` 返回受影响行数 |
+| 只读浏览 | — | **12/12 PASS** | 白名单/子域/协议/内网、重定向复核、正文抽取、段落高亮、日志 |
+| 桌面边界 | — | **9/9 PASS** | 9 应用白名单、拒绝任意命令、窗口列表、截图、无 `uiautomation` 时降级 |
+| 例程 | — | **18/18 PASS** | 跨午夜安静时段、daily/interval、三类预览、当天去重、后台线程 |
+| 能力目录 | — | **12/12 PASS** | 四插槽、默认配方、目录注入、目录穿越拦截、插件版本不兼容即禁用 |
+| 路径解耦 | — | **7/7 PASS** | `APP_DIR`/`USER_DATA_DIR` 分离、旧数据只复制不删除、目录创建 |
+| 模型层 | — | **9/9 PASS** | 四 provider、本地免 Key、只切一次兜底、客户端复用、`ping` 缺 Key |
 | MCP 链路 | — | **7/7 PASS** | 握手、发现、只读、写入拒绝/确认、坏命令隔离 |
 | 语音与语种 | — | **15/15 PASS** | 清洗/截断/音色路由/语种与音色独立/旧值迁移/跨语种提示/整段一次合成/队列/降级；6 音色真实合成；5 档真实模型语种实跑 |
 | 语音输入 | — | **7/7 单测 PASS，真实模型 PASS** | 文本归一化、缺模型、假流录音、partial、状态；真实 Vosk 中文模型识别合成音成功；真人麦克风未复测 |
@@ -207,8 +250,10 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | 密钥 | 智谱 key 只在 `.env`；`config.py` 从环境变量读，仓库里没有明文 |
 | 正式库 | `data/baymax.db`（`data/` 已 gitignore） |
 | 测试库 | `data/audit_*`、`data/memeval_*`、`data/taskeval_*`、`data/chatflow_*`、`data/smoke_*`，可整目录删除，不影响正式数据 |
-| 本轮改动 | Phase 0：`core/{agent_runtime,trajectory}.py`、`core/brain.py`、`desktop/main_window.py`；Phase 1：`core/{db,memory,rag,tools,review}.py`、`desktop/main_window.py`、`prompts.py`、`requirements.txt`；新增 `scripts/{memory_blocks_eval,weekly_review}.py`、`tests/{test_memory_blocks,test_knowledge,test_review}.py`；本轮改动在公开仓库 `SWI423/Andy-Desk` 的 `main` |
-| 回归入口 | 先跑 `pytest tests -q`（应 106 passed），再跑 `functional_audit.py`（应 50/50）、`memory_blocks_eval.py`（应 3/3） |
+| 本轮改动 | Phase 2：`core/{permissions,audit,browser,desktop_ops,llm,routine}.py`、`core/{tools,brain,mcp_client,agent_runtime,db}.py`、`desktop/main_window.py`、`prompts.py`；Phase 3：`config.py`、`core/capabilities.py`、`desktop/wizard.py`、`main.py`、`packaging/{andy.spec,build.ps1,README.md}`；新增 `scripts/{smoke_package,shots_phase23}.py`、8 个测试文件；改动在公开仓库 `SWI423/Andy-Desk` 的 `main` |
+| 回归入口 | `pytest tests -q`（应 192 passed）→ `scripts/functional_audit.py`（应 67/67）→ `scripts/task_eval.py`（应 19/19）→ `scripts/smoke_package.py`（应 10/10） |
+| 打包 | `pwsh packaging/build.ps1` 产出 `dist/Andy/`（onedir，约 190MB）；换 conda 环境要确认 `sys.base_prefix\Library\bin\*.dll` 存在，否则启动无响应 |
+| 能力目录 | `USER_DATA_DIR/capabilities/`；默认配方/技能/插件随仓库提交，启停状态与 `mcp/servers.json` 已 gitignore |
 | 知识依赖 | `pypdf` 抽 PDF、`python-docx` 抽 DOCX；扫描版 PDF 无 OCR，需先做文字识别 |
 | 知识数据 | `knowledge_docs/knowledge_chunks` 在正式库 `data/baymax.db`；导入文件路径记录在本机，迁移电脑后原文件不存在不影响已抽出的片段 |
 | MCP 配置 | `mcp_servers.json` 不入库（已在 `.gitignore`）；从 `mcp_servers.example.json` 复制后改 `command/args/cwd` |
@@ -220,6 +265,7 @@ python scripts\chat_flow.py          # 11 轮连续对话
 
 **P0：先补“真实使用”这一课**
 
+0. 打包产物目前只在本机冒烟（`scripts/smoke_package.py`，10/10）。下一步拷到**没装 Python 的干净 Windows 机器**跑 `--selftest` 和一轮真实对话，记录缺 DLL/缺 VC 运行库的问题；这一项没做，就不能说“发出去能用”。
 1. 挂机 24 小时，验证跨天提醒、休眠唤醒、补发是否只发一次；现在只做过手动触发。
 2. 记忆评测目前主评测 10 问句、扩展复核 15 问句；继续扩到 50+，并直接用真实聊天记录做语料，防止只在合成句上好看。
 3. 记录“假报喜拦截”触发次数与最终是否落库，跑一周看还剩多少；如果仍高，考虑换更强的模型或加确定性解析。
@@ -309,8 +355,8 @@ python scripts\chat_flow.py          # 11 轮连续对话
 
 | 检查项 | 命令 | 结果 |
 |---|---|---|
-| 单元测试 | `pytest tests -q` | **106 passed**（MCP 7 + 语音与语种解绑 15 + 基本问答 16 + ASR 7 + 运行时事件 4 + Phase 1 记忆/知识/复盘 11） |
-| 离线功能审计 | `scripts/functional_audit.py` | **50/50 PASS** |
+| 单元测试 | `pytest tests -q` | **192 passed**（Phase 2 权限 11 / 审计 8 / 浏览器 12 / 桌面 9 / 例程 18；Phase 3 能力 12 / 路径 7 / 模型 9；其余为前期存量） |
+| 离线功能审计 | `scripts/functional_audit.py` | **67/67 PASS**（新增权限与审计 7 项、执行边界 10 项；表数量校正为 13） |
 | 记忆评测 | `scripts/memory_eval.py` | 混合 **R@1 100% / R@3 100% / MRR 1.00 / 噪声 0.10** |
 | 记忆扩展复核 | `scripts/eval_memory.py --variant hybrid` | **15 问句 / 39 条语料 hit@1 100%、MRR 1.00** |
 | 任务评测 | `scripts/task_eval.py` | **19/19 PASS** |
@@ -320,10 +366,12 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | 周复盘 | `scripts/weekly_review.py` | 生成 `docs/weekly_review_2026-11-29.md`；当前空任务库为 0 新建/0 完成 |
 | 语音与语种 | `tests/test_voice.py` + 真实合成 | **15/15 PASS**；6 音色真实合成成功；5 档真实模型语种实跑符合；语种与音色互不覆盖 |
 | GUI 全流程 | `scripts/smoke_gui.py` | **PASS**，`logs/gui_flow.png` |
-| 窗口自检 | `main.py --selftest` | **11 项检查**；配好 `.env` 与 ASR 模型全 OK，缺 key 仅“对话核心”FAIL；截图 `logs/selftest_window.png` |
+| 窗口自检 | `main.py --selftest` | **17 项检查全 OK**；`llm.health_check` 改为结构自检，另有“模型配置”“语音输入模型”两行说明 Key 与模型状态；截图 `logs/selftest_window.png` |
+| 打包产物 | `dist/Andy/Andy.exe --selftest` | 17 模块 OK，**8.3 秒**退出，产物 **189.6 MB**（onedir） |
+| 打包冒烟 | `scripts/smoke_package.py` | **10/10 PASS**：临时 `ANDY_HOME`、DB/日志/截图/能力目录齐全、未写回 exe 目录、17 次 `: OK` |
 | 并发写 | 8 线程建任务 | 0 错误、8 条全在、无重复 |
 
-未覆盖：长时间挂机跨天、真实到点触发、100 次混合读写压测、多用户/多设备、真实第三方 MCP server 兼容性。
+未覆盖：长时间挂机跨天、真实到点触发、100 次混合读写压测、多用户/多设备、真实第三方 MCP server 兼容性、**无 Python 的干净机器上运行打包产物**、浏览器真实联网抓取（只做了白名单/内网/重定向的离线单测）、`desktop_click` 真实控件点击（`uiautomation` 未安装）。
 
 ---
 
@@ -357,3 +405,7 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | 2026-11-28 | **空白回复修复**：硬拦截回复不走流式，窗口补写最终 reply，提交 `198eb97` |
 | 2026-11-28 | **语音输入 + 整段 TTS**：新增 `core/asr.py`（Vosk + sounddevice 离线识别）、桌面“语音输入”按钮、`ASRWorker` 子线程；TTS 去掉流式逐句，改为回复完成后整段合成一次；单测 91 项（ASR 7 + 语音 15 + 基本问答 16） |
 | 2026-11-28 | **左右分列气泡 + Phase 0 运行时骨架**：桌面改浅绿双卡布局；新增 `core/agent_runtime.py` 六类事件、`core/trajectory.py` JSONL 轨迹、桌面工具进度与停止按钮、CLI 事件消费；单测 95 项（新增运行时事件 4） |
+| 2026-11-29 | **Phase 1 个人大脑**：五类记忆块、改值历史、记忆面板、四知识空间、记忆块评测、周复盘；单测 106 项；提交 `f51107f` |
+| 2026-11-29 | **Phase 2 受控执行**：`core/permissions.py` 五级闸门 + `core/audit.py` 脱敏审计（`audit_log`）、`core/browser.py` 只读白名单、`core/desktop_ops.py` 9 应用白名单、`core/llm.py` 四 provider + 一次性兜底、`core/routine.py` 三类例程 + 安静时段；17 工具全部登记权限；**新增单测 58 项**；审计 67/67 |
+| 2026-11-29 | **Phase 3 打包与扩展**：`config.py` 路径解耦与旧数据迁移、`core/capabilities.py` 四插槽与能力页、`desktop/wizard.py` 三步向导与 `--setup`、`packaging/` onedir 打包、`scripts/smoke_package.py` 冒烟；**新增单测 28 项**、单测总量 192；打包 10/10、189.6 MB |
+| 2026-11-29 | **缺陷修复**：`db.execute` 按语句类型返回 `lastrowid`/`rowcount`（`audit.clear()` 少删一行的假象由此修正）；健康检查语义从“配没配 Key”改为“模块结构是否完好”；conda 打包补收 `Library\bin\*.dll`（`sqlite3.dll`、`libssl/libcrypto` 缺失表现为导入失败或启动无响应） |

@@ -29,12 +29,15 @@ def get_conn() -> sqlite3.Connection:
 
 
 def execute(sql: str, params: tuple = ()) -> int:
-    """执行写语句，返回 lastrowid（无则返回受影响行数）"""
+    """执行写语句：INSERT 返回 lastrowid，其余返回受影响行数（DELETE 不能用 lastrowid）"""
     with _LOCK:
         conn = get_conn()
         cur = conn.execute(sql, params)
         conn.commit()
-        return cur.lastrowid or cur.rowcount
+        verb = sql.lstrip().split(None, 1)[0].upper() if sql.strip() else ""
+        if verb in ("INSERT", "REPLACE"):
+            return cur.lastrowid or cur.rowcount
+        return cur.rowcount
 
 
 def executemany(sql: str, seq) -> int:
@@ -207,6 +210,33 @@ CREATE TABLE IF NOT EXISTS user_profile (
     key   TEXT PRIMARY KEY,
     value TEXT,
     updated_at TEXT
+);
+
+-- ================= 审计日志（P2-2）：谁在什么时候调了什么、是否确认 =================
+CREATE TABLE IF NOT EXISTS audit_log (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT NOT NULL,
+    turn_id     TEXT,
+    user        TEXT,
+    source      TEXT NOT NULL DEFAULT 'agent',   -- agent/cli/gui/tool/script
+    tool        TEXT NOT NULL,
+    permission  TEXT NOT NULL DEFAULT 'read',
+    args_digest TEXT,                            -- 脱敏后的参数摘要，不含密钥明文
+    decision    TEXT NOT NULL,                   -- allow/confirm/deny/auto
+    executed    INTEGER NOT NULL DEFAULT 0,      -- 是否真的执行了
+    ok          INTEGER,                         -- 1 成功 / 0 失败
+    error       TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_log(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_tool ON audit_log(tool, ts DESC);
+
+-- ================= 定时例程（P2-6）：每天最多跑一次，重复不打扰 =================
+CREATE TABLE IF NOT EXISTS routine_runs (
+    name      TEXT PRIMARY KEY,
+    run_date  TEXT NOT NULL,
+    fired_at  TEXT NOT NULL,
+    status    TEXT NOT NULL DEFAULT 'shown'     -- shown/skipped/error
 );
 """
 

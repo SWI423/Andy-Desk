@@ -842,6 +842,134 @@ Wen 先说“我喜欢跑步”，过几天说“我改主意了，喜欢游泳�
 
 ---
 
+## 决策 12：所有写/执行/联网走同一道五级权限闸门，审计只留脱敏指纹
+
+### 场景
+Wen 说“帮我把这三个任务都标完成”。模型可能一次发三个 `task_update`，也可能把“标完成”理解成“删除”。之前工具直接执行，用户只看到结果，既没有“要不要确认”的机会，出问题也查不到是谁、在哪个回合、带了什么参数。
+
+### 两种做法
+- **A 工具各自判断**：每个工具自己弹确认。简单，但 17 个工具会有 17 套口径，新增工具容易漏。
+- **B 统一闸门 + 审计**：`core/permissions.py` 按五级判定，`core/audit.py` 统一落库，工具只声明级别。
+
+### 决定（2026-11-29）
+采用 B。默认 `read=allow、write_local=confirm、execute=confirm、network=confirm、account=deny`；可用 `PERMISSION_POLICY="execute=allow,network=deny,..."` 覆盖单级。`request(tool, permission, session_id, turn_id)` 只判定不执行，返回 `allow/confirm/deny/auto/missing`；**没有确认通道时返回 `missing` 并拒绝**，不默认放行。`APPROVAL_MODE=ask|auto` 只影响“是否需要真人点确认”，不改变级别本身。
+
+审计落 `audit_log`，字段：`ts/turn_id/user/source/tool/permission/args_digest/decision/executed/ok/error/duration_ms`。`redact()` 命中 `api_key/token/secret/password/authorization/cookie/session/credential` 的键写 `****`，单值截 120 字、整条截 500 字。`stats()["unapproved_executed"]` 专门统计“决策是 deny/missing 却 executed=1”的脏数据，测试与审计脚本都断言为 0。
+
+### 代码入口
+- `core/permissions.py::permission_of/request/set_confirm/set_auto/clear_confirm/clear_auto/summary/health_check`
+- `core/audit.py::redact/args_fingerprint/record/recent/stats/clear/health_check`
+- `core/brain.py::run_calls`：`tool_start → 重复判定 → approval_request → request → 调用(preapproved=True) → audit.record`
+- `core/tools.py::TOOL_PERMISSIONS`（与 `TOOL_REGISTRY`/`TOOLS` 严格同名，`health_check` 校验三方一致）
+
+### 代价与边界
+- 连续写多个任务会逐个弹窗；`auto` 模式能省事，但等于放弃人工把关，只给受信任脚本/测试用。
+- 审计只留指纹与截断参数，事后能查到“调了什么工具、参数多长、是否成功”，但**不能还原完整参数原文**——这是有意的取舍。
+- `account` 级目前只有拒绝位，没有真实支付/登录工具可挂。
+
+---
+
+## 决策 13：网页只读走白名单 + 手动重定向复核，桌面只开固定应用
+
+### 场景
+“帮我查一下 Python 的 `asyncio` 文档”会触发 `web_fetch`；“打开记事本”会触发 `desktop_open`。如果直接 `requests.get(任意 URL)` 或 `os.system(用户给的命令)`，一句“打开 powershell 算个 1+1”就能执行任意命令。
+
+### 两种做法
+- **A 交给模型自由发挥**：给通用 `http_get`/`shell` 工具。能力最强，风险不可控。
+- **B 收窄到白名单 + 明确降级**：联网只允许 9 个技术域名，桌面只允许 9 个应用，做不到就明确说“不可用”。
+
+### 决定（2026-11-29）
+采用 B。
+
+- 联网：`docs.python.org, developer.mozilla.org, github.com, learn.microsoft.com, zhihu.com, csdn.net, juejin.cn, baike.baidu.com, open.bigmodel.cn`；只允许 `http/https`；解析后命中私有/回环/链路本地地址直接拒（`BROWSER_ALLOW_LOCAL=1` 才放行）；重定向手动跟最多 3 跳且**每跳重新过白名单**；响应上限 3 MB、正文抽 4000 字、超时 15 秒；不执行 JS。
+- 桌面：`notepad/calculator/explorer/paint/cmd/edge/chrome/vscode/taskmgr`，`shutil.which` + Program Files 兜底，`Popen` 不走 shell，参数按列表传；`click_control` 必须“窗口标题 + 控件名”，依赖 `uiautomation`，没装就返回不可用，**不按坐标兜底**（坐标点击等于绕过控件语义，误点风险高）。
+- 系统提示里加“执行边界”段与两条 fewshot，模型知道被拒时该怎么向用户解释，而不是换着法子重试。
+
+### 代码入口
+- `core/browser.py::check_url/_http_get/fetch/html_to_text/_pick/screenshot/history`
+- `core/desktop_ops.py::open_app/list_windows/screenshot/focus_window/click_control`
+- `core/tools.py::web_fetch/desktop_open/desktop_windows/desktop_screenshot/desktop_click`
+
+### 代价与边界
+- 白名单外的好网站打不开，需要用户自己粘内容或改 `BROWSER_ALLOWED_DOMAINS`。
+- 正则抽正文对 SPA 无效；截图依赖本机 Edge/Chrome。
+- 白名单是“域名后缀匹配”，`evil-github.com` 这类会被拒，但同域下的恶意页面仍可能被读到——只读不执行，风险可控。
+- `desktop_click` 当前实际不可用（未装 `uiautomation`），这是诚实降级，不是遗漏。
+
+---
+
+## 决策 14：模型层四 provider + 只在首次失败时切一次兜底
+
+### 场景
+主要用智谱 `glm-4-flash`；但有时想换 OpenAI，或在断网时用本机 Ollama。如果代码里写死一个 SDK，换模型要改代码；如果每次都重试兜底，会把一次故障放大成多次等待。
+
+### 怎么做
+- `LLM_PROVIDERS` 统一成 OpenAI 兼容结构：`zhipu/openai/ollama/lmstudio`，各有 `base_url/default_model/env_key/needs_key`。
+- `client()` 按 provider+key+base_url 缓存客户端；本地 provider 不要求 Key。
+- `switch_to_fallback()` 只在主 provider 首次失败时切一次，并在状态里标 `degraded`；同一次对话不再来回切。
+- `ping()` 做一次最小请求验证 Key/连通性；`describe()` 给界面和日志用。
+- `health_check()` 只看结构（provider 认识、base_url/model 非空），**不把“没配 Key”判成“模块坏”**——Key 状态由 `configured()` 单独表达。
+
+### 代码入口
+- `core/llm.py::provider_config/client/switch_to_fallback/ping/describe/configured/health_check/reset`
+- `core/brain.py::_stream_once`（失败后切兜底重试一次）
+
+### 代价与边界
+- 兜底只切一次：如果兜底也失败，直接把错误抛给用户，不再继续试。
+- 不同 provider 的模型能力差异没有做适配（工具调用格式、上下文长度），换模型可能需要调 prompt。
+- `health_check` 变“结构自检”后，不会因为缺 Key 报红；这是有意为之，避免打包环境误判，但意味着“绿灯”不等于“能用”，要看 `configured()`。
+
+---
+
+## 决策 15：例程先预览再进对话，安静时段跨午夜，当天只跑一次
+
+### 场景
+早间简报如果直接往聊天框里塞一大段，用户可能正在开会；面试提醒如果每天同一句，会变成噪音。另一方面，例程又不能在半夜弹。
+
+### 怎么做
+- 配方放 `capabilities/recipes/*.yaml`：`name/schedule/build/limit_minutes/keywords`。
+- `parse_quiet("23:00-07:30")` 支持跨午夜；`in_quiet()` 判断当前是否在窗口内；`quiet_end()` 给“下次可打扰时间”。
+- `due_now()`：`daily` 看 `at` + `limit_minutes`；`interval` 看 `every_minutes` 与 `start-end` 区间。
+- `build()` 三类：`overview`（任务+提醒概览）、`deadline`（24 小时内截止，没压力返回 skip）、`interview`（3 天内关键词命中，没有返回 skip）。
+- `run()` 先查安静时段与 `routine_runs`（name + 当天主键）去重，再返回内容但**不直接插入对话**；桌面弹 `RoutineDialog` 预览，点“收下”才进对话，“稍后再看”只关窗。
+- `RoutineRunner` 每 60 秒 tick 一次，跑在后台线程；窗口关闭时 `stop()`。
+
+### 代码入口
+- `core/routine.py::parse_quiet/in_quiet/quiet_end/due_now/build/run/check_all/RoutineRunner`
+- `desktop/main_window.py::RoutineBridge/RoutineDialog/_on_routine_preview`
+
+### 代价与边界
+- 60 秒 tick 意味着触发误差 ≤60 秒；程序关着不触发。
+- 当天去重按 name，不按内容：同一天改了配方参数也不会重跑。
+- 预览需要人点“收下”，无人值守时不会自动进对话——这是有意的，避免噪音。
+
+---
+
+## 决策 16：程序目录与用户数据解耦，能力目录可插拔，打包收全 conda DLL
+
+### 场景
+源码跑的时候数据就在仓库根；一旦打成 exe，如果还往 exe 目录写数据库，Program Files 下会因权限失败，升级也会覆盖用户数据。另一方面，“加一个技能/配方”不该重新打包。
+
+### 怎么做
+- `APP_DIR`：源码=仓库根，打包=exe 目录；`USER_DATA_DIR`：`ANDY_HOME` > 打包时 `%LOCALAPPDATA%\Andy` > 源码时仓库根。
+- `.env` 先读程序目录、再读用户目录且后者覆盖；`migrate_legacy_data()` **只复制不删除**，同名跳过。
+- `capabilities/{mcp,skills,recipes,plugins}` 四插槽；首次播种 3 个配方、示例技能、示例插件；启停写 `capabilities_state.json`；`skill_catalog()` 只注入一行式目录（≤12 条/900 字），`read_skill()` 做 realpath 校验防目录穿越；插件只校验 `api_version==1`，不执行代码。
+- 打包：PyInstaller onedir + `console=False`；`collect_submodules` 收 pyttsx3/edge_tts/vosk/sounddevice/pygame/docx/pypdf；排除 tkinter/matplotlib/pandas/scipy/PyQt5/PySide6；**必须收集 `sys.base_prefix\Library\bin\*.dll`**。
+
+### 代码入口
+- `config.py::APP_DIR/USER_DATA_DIR/migrate_legacy_data/paths_report`
+- `core/capabilities.py::ensure_layout/scan/skill_catalog/read_skill/recipes/recipe/set_enabled`
+- `desktop/wizard.py::SetupWizard/save_env/needs_setup/run_cli_setup`
+- `packaging/andy.spec`、`packaging/build.ps1`、`scripts/smoke_package.py`
+
+### 代价与边界
+- conda 的 `Library\bin` 全量收（68 个 DLL、18.4 MB），产物 189.6 MB；换 pyenv/系统 Python 时该目录可能不存在，spec 需要相应调整。
+- 只做了 onedir，没做 onefile（onefile 每次启动解压更慢，且更容易被杀软误报）。
+- 没在“从未装 Python”的干净机器验证；包未签名，SmartScreen 会提示。
+- 插件不执行代码，所以“插件”目前只是清单占位；真正的外部能力走 MCP。
+
+---
+
 ## 附录 A：参数总表
 
 | 参数 | 值 | 出处 | 作用 | 调大/调小的后果 |
@@ -895,6 +1023,18 @@ Wen 先说“我喜欢跑步”，过几天说“我改主意了，喜欢游泳�
 | 去重相似度 | > 0.9 | `memory.upsert_fact` | 判定"同一条" | 调低 → 不同事实被合并 |
 | 标题匹配阈值 | 0.45 | `tasks.find_by_title` | 兜底按标题找任务 | 调低 → 可能改错任务 |
 | 对话温度 | 0.5 | `brain._stream_once` | 随机性 | 调高 → 更活泼但更不守规则 |
+| `ANDY_HOME` | 空 | `config.py` | 用户数据根目录；空=按源码/打包自动定 | 指到只读目录 → 建库失败 |
+| `APPROVAL_MODE` | `ask` | 同上 | `ask` 需真人确认，`auto` 直接放行并记 `decision=auto` | 设 `auto` → 失去人工把关，只给测试/受信任脚本 |
+| `PERMISSION_POLICY` | 空 | 同上 | 覆盖单级策略，如 `execute=allow,network=deny` | 写错级别名 → 该级回落默认值 |
+| `LLM_PROVIDER` | `zhipu` | 同上 | 主 provider：`zhipu/openai/ollama/lmstudio` | 写错 → 启动日志报未知 provider，回落 zhipu |
+| `LLM_FALLBACK` | 空 | 同上 | 兜底 provider，只在首次失败时切一次 | 与主 provider 相同 → 等于没兜底 |
+| `BROWSER_TIMEOUT` | 15 秒 | 同上 | 单次网页请求超时 | 调大 → 卡住更久 |
+| `BROWSER_MAX_BYTES` | 3 MB | 同上 | 响应体上限，超了截断 | 调大 → 内存与解析耗时上升 |
+| `BROWSER_MAX_CHARS` | 4000 | 同上 | 抽正文后送模型的字数 | 调大 → 上下文变长 |
+| `BROWSER_ALLOW_LOCAL` | 0 | 同上 | 是否允许解析到内网/回环 | 设 1 → 可读本机服务，风险自负 |
+| `ROUTINE_ENABLED` | 1 | 同上 | 是否启动例程心跳 | 设 0 → 只有手动预览能触发 |
+| `ROUTINE_TICK_SECONDS` | 60 秒 | 同上 | 例程检查间隔 | 调小 → 更准但唤醒多 |
+| `QUIET_HOURS` | `23:00-07:30` | 同上 | 安静时段，支持跨午夜 | 清空 → 回到默认窗口 |
 
 **说明**：token 预算是估算（中文 1 字≈1、其它 4 字符≈1），不是精确计费；实际消耗以服务商计费为准。
 
@@ -910,6 +1050,15 @@ Wen 先说“我喜欢跑步”，过几天说“我改主意了，喜欢游泳�
 | 五类记忆块、改值历史、面板数据 | `core/memory.py` + `core/db.py` | `block_for` / `update_memory` / `set_memory_status` / `memory_revisions` |
 | 知识空间、文档导入、片段检索 | `core/rag.py` | `import_file` / `search_knowledge` / `list_docs` / `get_chunks` |
 | 周复盘 | `core/review.py` | `weekly_review` / `save_weekly_report` |
+| 权限分级与确认通道 | `core/permissions.py` | `permission_of` / `request` / `set_confirm` / `set_auto` / `summary` |
+| 审计记录与脱敏 | `core/audit.py` | `redact` / `args_fingerprint` / `record` / `recent` / `stats` / `clear` |
+| 网页只读、白名单、正文抽取 | `core/browser.py` | `check_url` / `fetch` / `html_to_text` / `screenshot` / `history` |
+| 桌面应用白名单、窗口、截图 | `core/desktop_ops.py` | `open_app` / `list_windows` / `screenshot` / `focus_window` / `click_control` |
+| 模型 provider、兜底、自检 | `core/llm.py` | `provider_config` / `client` / `switch_to_fallback` / `ping` / `describe` |
+| 定时例程、安静时段 | `core/routine.py` | `parse_quiet` / `in_quiet` / `due_now` / `build` / `run` / `RoutineRunner` |
+| 能力目录、技能、插件 | `core/capabilities.py` | `ensure_layout` / `scan` / `skill_catalog` / `read_skill` / `set_enabled` |
+| 首次向导 | `desktop/wizard.py` | `SetupWizard` / `save_env` / `needs_setup` / `run_cli_setup` |
+| 打包 | `packaging/andy.spec` / `packaging/build.ps1` | onedir、`Library\bin\*.dll`、体积统计 |
 | 向量化、余弦、向量缓存 | `core/embedding.py` | `embed_texts` / `embed_query` / `cosine` / `to_blob` |
 | 任务、子任务、进度、概览 | `core/tasks.py` | `create_task` / `update_task` / `find_by_title` / `today_overview` |
 | 提醒规则、心跳、补发 | `core/scheduler.py` | `parse_expr` / `compute_next` / `create_reminder` / `Scheduler` |
@@ -939,18 +1088,24 @@ Wen 先说“我喜欢跑步”，过几天说“我改主意了，喜欢游泳�
 | 提醒规则算得对不对 | `python -m core.scheduler` | 打印 once/daily/weekly 的 `compute_next` 结果 |
 | 工具是否真的执行 | `python scripts/check_multi_tool.py` | 日志出现 `[tool] task_update ... -> True`；脚本每次跑用独立测试库，不污染正式数据 |
 | 建档内容 | `python scripts/init_user.py --show` | 显示 Wen / 2026-11-25 / Andy |
-| 单元测试 | `python -m pytest tests -q` | 106 passed（含 MCP 7、语音与语种解绑 15、基本问答 16、ASR 7、运行时事件 4、Phase 1 11） |
+| 单元测试 | `python -m pytest tests -q` | 192 passed（Phase 2 58 + Phase 3 28 + 存量 106） |
+| 权限闸门 | `python -m pytest tests/test_permissions.py tests/test_audit.py -q` | 11 + 8 passed：读放行、写/执行确认、拒绝不执行、密钥打码、`unapproved_executed=0` |
+| 网页与桌面边界 | `python -m pytest tests/test_browser.py tests/test_desktop_ops.py -q` | 12 + 9 passed：白名单/内网/重定向、9 应用、任意命令拒绝、`uiautomation` 缺失降级 |
+| 例程 | `python -m pytest tests/test_routine.py -q` | 18 passed：跨午夜安静时段、daily/interval、三类预览、当天去重 |
+| 能力与路径 | `python -m pytest tests/test_capabilities.py tests/test_paths.py tests/test_llm.py -q` | 12 + 7 + 9 passed |
+| 打包冒烟 | `pwsh packaging/build.ps1` 后 `python scripts/smoke_package.py` | 10/10 PASS，产物约 190 MB，自检 8.3 秒退出 |
+| 三张验收截图 | `python scripts/shots_phase23.py` | `docs/images/{capability_panel,routine_preview,setup_wizard}.png` |
 | 基本问答校准 | `python -m pytest tests/test_basic_answers.py -q` | 16 passed：星期/日期/几点本地回答，任务句不拦截，错误时间纠正，条件句不误改 |
 | MCP 协议与权限 | `python -m pytest tests/test_mcp.py -q` | 7 passed：握手、发现、只读、写入拒绝/确认、坏命令隔离 |
 | MCP 真实配置 | 复制 `mcp_servers.example.json` 为 `mcp_servers.json`，启动 `python main.py --selftest` | 日志出现“MCP：1 个 server，3 个工具” |
 | 语音清洗与降级 | `python -m pytest tests/test_voice.py -q` | 15 passed |
 | 语音真实链路 | 勾选窗口“语音”并打开“语言/音色”，或 `python main.py --cli --voice --lang en-GB --voice-mode zh-CN` | 语种和音色可分别切换；中文提问选英文语种也会英文回答；跨语言组合有提示但可保存；断网退回 SAPI 或只显示文字 |
-| 离线功能审计 | `python scripts/functional_audit.py` | 50 项全 PASS，独立库 |
+| 离线功能审计 | `python scripts/functional_audit.py` | 67 项全 PASS，独立库 |
 | 记忆检索评测 | `python scripts/memory_eval.py` | 混合 R@1 100% / R@3 100% / MRR 1.00 / 噪声 0.10 |
 | 任务场景评测 | `python scripts/task_eval.py` | 18 场景 19/19 PASS（真调模型） |
 | 多轮连续对话 | `python scripts/chat_flow.py` | 11 轮 4/4 PASS |
 | 假报喜拦截 | `pytest tests/test_regressions.py -q -k fake` | 2 项通过：重试后真实落库；一直不调工具时如实告知 |
-| 界面 | `python main.py --selftest` | 3.5 秒后退出，`logs/selftest_window.png` |
+| 界面 | `python main.py --selftest` | 约 4 秒后退出，17 项检查全 OK，`logs/selftest_window.png` |
 
 ---
 
@@ -979,6 +1134,13 @@ Wen 先说“我喜欢跑步”，过几天说“我改主意了，喜欢游泳�
 | 17 | MCP 工具描述不完全可信 | 描述和返回来自外部 server | 恶意 server 可能诱导模型调用危险工具 | 只接可信 server；写工具逐次确认；不把返回当指令 |
 | 18 | 语音依赖网络与音频设备 | edge-tts 需联网；SAPI 需声卡 | 断网首句慢；无设备时静音 | 失败只提示一次，不阻塞文字；可调 SAPI 兜底 |
 | 19 | 语音输入先做 Vosk 离线小模型 | 没有唤醒词、没有说话人分离、真人麦克风端到端未复测 | 不联网也能说；准确率受环境影响 | 后续按实际识别质量决定换大模型或加云端口径 |
+| 20 | 浏览器不执行 JS | SPA/需登录页面只拿到骨架 | 部分站点读不到正文 | 需要时引内核级渲染，但要重估体积与白名单 |
+| 21 | 桌面点击依赖 `uiautomation` | 未安装时 `desktop_click` 明确不可用 | 只能开应用、置顶、截图，不能点控件 | 装上即可用；不提供坐标点击兜底 |
+| 22 | 权限确认会打断多步写 | 连续写 3 个任务弹 3 次 | 手动操作变慢 | 可设 `APPROVAL_MODE=auto`，但等于放弃人工把关 |
+| 23 | 打包未在干净机器验证 | 只在本机冒烟，依赖 conda 的 `Library\bin` | 换机器可能缺 VC 运行库 | 拷到无 Python 的 Windows 上跑 `--selftest` |
+| 24 | 打包未签名 | SmartScreen 提示未知发布者 | 首次运行需手动放行 | 代码签名证书 |
+| 25 | 例程 60 秒 tick、关程序不跑 | 触发误差 ≤60 秒；退出期间不触发 | 无人值守场景不适用 | 计划任务/常驻服务 |
+| 26 | 技能/插件不执行代码 | 插件只校验清单 | 扩展能力实际仍靠 MCP | 需要时加沙箱进程 |
 
 ---
 
@@ -993,3 +1155,4 @@ Wen 先说“我喜欢跑步”，过几天说“我改主意了，喜欢游泳�
 | 2026-11-26 | 决策 2、4 由 Wen 授权 Andy 决定：两项均保持现状，补记理由与升级触发条件 |
 | 2026-11-26 | 新增决策 8（stdio MCP 客户端 + 权限门）与决策 9（edge-tts + SAPI 兜底）；决策 5 标注“MCP 已接 stdio、HTTP 仍未做” |
 | 2026-11-27 | 决策 9 修订：语种与音色从“八档绑定”拆成 `language_mode` / `voice_mode` 两个独立设置，默认音色跟随语种，跨语言组合提示但不阻止；补旧设置迁移与解绑测试 |
+| 2026-11-29 | 新增决策 12～16：五级权限闸门 + 脱敏审计、浏览器/桌面白名单、四 provider 与一次性兜底、例程预览与安静时段、路径解耦 + 能力目录 + 打包收全 DLL；附录 A 补 15 个参数，附录 B 补 10 个入口，附录 D 补 7 条边界 |

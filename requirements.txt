@@ -16,6 +16,8 @@ python-docx>=1.1      # 知识空间 DOCX 文本抽取
 # === 工具 ===
 APScheduler>=3.10.0    # 提醒心跳调度
 python-dotenv>=1.0.0   # 读取 .env 环境变量
+PyYAML>=6.0            # capabilities/recipes/*.yaml 解析
+Pillow>=10.0           # 桌面截图（ImageGrab）
 
 # === 语音输入（ASR，离线）===
 vosk>=0.3.45           # 本地中文语音识别
@@ -29,5 +31,9 @@ pygame>=2.5.0          # 播放 mp3
 # === 测试 ===
 pytest>=7.0.0          # 单元测试
 
-# === P2 桌面自动化（后续装）===
-# wxauto>=0.1.0          # 微信自动化
+# === 打包（仅发布时需要）===
+# pyinstaller>=6.0     # packaging/build.ps1 使用；日常开发不必安装
+
+# === 可选能力（按需装，不装会明确降级）===
+# uiautomation>=2.0      # desktop_click 的已知控件点击；不装时该工具返回“不可用”
+# wxauto>=0.1.0          # 微信自动化（未接入）

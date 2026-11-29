@@ -35,7 +35,7 @@ def tmp_db(tmp_path, monkeypatch):
 def test_runtime_wraps_brain_into_ordered_events(tmp_path, monkeypatch):
     path = tmp_path / "trajectory.jsonl"
 
-    def fake_ask(text, on_event=None, should_stop=None, session_id=None):
+    def fake_ask(text, on_event=None, should_stop=None, session_id=None, turn_id=""):
         assert callable(should_stop)
         on_event({"type": "text_delta", "text": "你好"})
         on_event({"type": "tool_start", "name": "task_list", "args": {}})
@@ -69,7 +69,7 @@ def test_runtime_wraps_brain_into_ordered_events(tmp_path, monkeypatch):
 def test_runtime_marks_cancelled_without_polluting_reply(tmp_path, monkeypatch):
     path = tmp_path / "trajectory.jsonl"
 
-    def fake_ask(text, on_event=None, should_stop=None, session_id=None):
+    def fake_ask(text, on_event=None, should_stop=None, session_id=None, turn_id=""):
         on_event({"type": "text_delta", "text": "说到一半"})
         return {"reply": "", "tools_called": [], "tool_results": [],
                 "context_meta": {}, "error": None, "cancelled": True}
@@ -116,7 +116,7 @@ def test_brain_emits_tool_events(tmp_db, monkeypatch):
 
     monkeypatch.setattr(brain, "_stream_once", fake_stream)
     monkeypatch.setattr(brain.tools, "call_tool",
-                        lambda name, args: {"ok": True, "tasks": []})
+                        lambda name, args, **kw: {"ok": True, "tasks": []})
     events = []
     result = brain.ask_baymax("今天有什么任务？", on_event=events.append)
 

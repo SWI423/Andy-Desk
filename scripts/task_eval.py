@@ -15,6 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ["EMBED_ENABLED"] = "0"          # 任务链路不需要向量，省调用
 os.environ.setdefault("DATA_DIR", f"data/taskeval_{datetime.now():%H%M%S}")
+os.environ["ANDY_APPROVAL_MODE"] = "auto"  # 评测脚本：受信任自动化，审计里记 auto
 
 RESULTS = []
 

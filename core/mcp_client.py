@@ -427,7 +427,7 @@ class MCPManager:
     def get_openai_tools(self) -> List[dict]:
         return [t for t in self.tools]
 
-    def call_tool(self, fn_name: str, arguments: dict) -> dict:
+    def call_tool(self, fn_name: str, arguments: dict, preapproved: bool = False) -> dict:
         adapter = self._by_name.get(fn_name)
         if not adapter:
             return {"ok": False, "error": f"未知 MCP 工具 {fn_name}"}
@@ -436,7 +436,10 @@ class MCPManager:
                 return {"ok": False,
                         "error": (f"MCP 工具 {adapter['server']}/{adapter['tool']} 属于写入型，"
                                   "当前未授权；请在配置里 allow_write=true 并设置 MCP_ALLOW_WRITE=1")}
-            if self.confirm is not None:
+            if preapproved:
+                # Agent 循环的权限闸门已经问过用户，这里不重复弹窗
+                pass
+            elif self.confirm is not None:
                 try:
                     approved = bool(self.confirm(adapter["server"], adapter["tool"], arguments or {}))
                 except Exception as e:
@@ -457,6 +460,13 @@ class MCPManager:
     def is_write_tool(self, fn_name: str) -> bool:
         adapter = self._by_name.get(fn_name)
         return bool(adapter and not adapter["read_only"])
+
+    def permission_of(self, fn_name: str) -> str:
+        """MCP 工具映射到宿主权限级别：只读=read，写入=write_local"""
+        adapter = self._by_name.get(fn_name)
+        if adapter is None:
+            return "write_local"
+        return "read" if adapter["read_only"] else "write_local"
 
     def status(self) -> dict:
         return {
@@ -505,8 +515,12 @@ def get_openai_tools() -> List[dict]:
     return get_manager().get_openai_tools()
 
 
-def call_tool(fn_name: str, arguments: dict) -> dict:
-    return get_manager().call_tool(fn_name, arguments)
+def call_tool(fn_name: str, arguments: dict, preapproved: bool = False) -> dict:
+    return get_manager().call_tool(fn_name, arguments, preapproved=preapproved)
+
+
+def permission_of(fn_name: str) -> str:
+    return get_manager().permission_of(fn_name)
 
 
 def set_confirm_callback(fn):

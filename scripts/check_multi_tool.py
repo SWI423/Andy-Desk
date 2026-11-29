@@ -9,6 +9,7 @@ from datetime import datetime
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.environ.setdefault("DATA_DIR", f"data/tooltest_{datetime.now():%H%M%S}")
+os.environ["ANDY_APPROVAL_MODE"] = "auto"  # 脚本自测：受信任自动化
 
 from core import db, tasks, brain
 

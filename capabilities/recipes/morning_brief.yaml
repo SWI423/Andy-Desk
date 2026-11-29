@@ -1,0 +1,6 @@
+name: morning_brief
+title: 早间简报
+schedule: {type: daily, at: "08:00"}
+quiet_hours: "23:00-07:30"
+limit_minutes: 45
+build: overview

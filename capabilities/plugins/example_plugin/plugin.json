@@ -1,0 +1,8 @@
+{
+  "name": "example_plugin",
+  "title": "示例插件（未启用）",
+  "api_version": 1,
+  "entry": "main.py",
+  "permissions": ["read"],
+  "description": "只用来演示清单格式；Andy 不会自动执行插件代码。"
+}

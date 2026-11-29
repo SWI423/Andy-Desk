@@ -22,6 +22,10 @@ venv/
 
 # MCP 实际配置（可能含本机路径/密钥）
 mcp_servers.json
+capabilities/mcp/servers.json
+
+# 能力目录的启停状态（个人选择，默认配方/示例仍入库）
+capabilities/capabilities_state.json
 
 # IDE
 .vscode/

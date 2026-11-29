@@ -192,6 +192,8 @@
 | P2-5 | 本地模型兜底 | 模型层抽象为 OpenAI-compatible；支持 Ollama/Qwen | 断网/隐私场景可切本地 |
 | P2-6 | 定时 routine | 早间简报、截止盯防、面试准备；安静时段 + 先预览 | 不半夜乱弹，不重复打扰 |
 
+**2026-11-29 完成 P2-1～P2-6**：`core/permissions.py` 五级闸门 + `core/audit.py` 脱敏审计（`audit_log` 13 张表之一）；`core/browser.py` 白名单只读、重定向逐跳复核、内网拦截；`core/desktop_ops.py` 9 个固定应用 + 窗口列表 + 截图 + 已知控件点击；`core/llm.py` 四 provider + 只切一次兜底；`core/routine.py` 三类配方 + 跨午夜安静时段 + 当天去重 + 预览；`brain.run_calls` 统一接入闸门与审计。验证：`pytest` 新增 40 项、`functional_audit.py` 67/67，详见 `docs/PROGRESS.md` 5.4。
+
 ### Phase 3：打包与扩展（P1/P2，约 2～3 周）
 
 | 编号 | 任务 | 具体内容 | 验收标准 |
@@ -202,6 +204,8 @@
 | P3-4 | PyInstaller onedir | 打包解释器 + 内核 + 默认资源；模型/数据外置 | 干净 Windows 机器能启动 |
 | P3-5 | 首次启动向导 | 填 API Key、选模型目录、检测麦克风/扬声器 | 不需要看 README 也能跑起来 |
 | P3-6 | 冒烟测试 | 干净机器上跑：对话、任务、提醒、ASR、TTS、MCP | 五项全过才算可交付 |
+
+**2026-11-29 完成 P3-1～P3-6**：`config.py` 拆分 `APP_DIR`/`USER_DATA_DIR` 并支持只复制不删除的旧数据迁移；`core/capabilities.py` 四插槽 + 默认配方/示例技能/示例插件；能力页可启停、读技能、看审计；`desktop/wizard.py` 三步向导 + `--setup`；`packaging/andy.spec` + `build.ps1` 产出 onedir（189.6 MB，启动 8.3 秒）；`scripts/smoke_package.py` 10/10。**边界**：只在当前 Windows 机器冒烟，未在无 Python 的干净机器验证；包未签名。详见 `docs/PROGRESS.md` 5.5。
 
 ---
 
@@ -302,17 +306,13 @@ USER_DATA_DIR = Path(os.getenv("ANDY_HOME", Path.home() / "AppData/Local/Andy"))
 
 ## 第七章 下一步
 
-本轮已完成：
+**2026-11-29 状态**：Phase 0、1、2、3 的 P0-1～P3-6 已全部实现并验证（见 `docs/PROGRESS.md` 5.2～5.5）。Phase 3 的 P3-4 只在当前 Windows 机器做过 onedir 冒烟，**没有在“从未装过 Python”的干净机器上验证**，这是当前最大的未验收项。
 
-- ASR 模块与桌面按钮；
-- TTS 改为整段回复一次合成；
-- 新增 ASR 单测，全量测试通过。
+下一轮建议按这个顺序：
 
-下一轮建议直接进入 **Phase 0**：
+1. **干净机器验收**：把 `dist/Andy` 拷到没装 Python 的 Windows 机器，跑 `--selftest` 与一轮真实对话，记录缺 DLL/缺 VC 运行库的情况。
+2. **远程 MCP（HTTP/SSE）**：目前只支持 stdio；补传输层时要沿用同一套权限门与审计字段。
+3. **工具级权限配置**：现在按级别（read/write_local/…）统一策略，下一步允许 `PERMISSION_POLICY` 精确到工具名，并保留级别兜底。
+4. **动态网页**：浏览器只读目前是正则抽正文，SPA 页面抽不到；如需覆盖，引入内核级渲染，但要重新评估 3MB/白名单/截图边界。
+5. **代码签名与安装器**：解决 SmartScreen 提示；如果要自动更新，先定“程序目录只读、用户数据独立”的升级协议（P3-1 已打好基础）。
 
-1. 抽 `agent_runtime.py` 和事件协议；
-2. 加轨迹 JSONL；
-3. 桌面改成消费事件，补工具进度卡片；
-4. 用“现在几点/明天安排/新建提醒”三条链路做窗口级验收。
-
-这一步做完，再去做记忆块和知识空间，返工最少。

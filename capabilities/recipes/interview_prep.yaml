@@ -1,0 +1,7 @@
+name: interview_prep
+title: 面试准备
+schedule: {type: daily, at: "21:00"}
+quiet_hours: "23:00-07:30"
+limit_minutes: 30
+build: interview
+keyword: 面试
