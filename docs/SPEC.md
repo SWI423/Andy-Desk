@@ -390,7 +390,7 @@ Vosk 中文小模型离线识别，16 kHz 单声道，单次上限 `ASR_MAX_SECO
 
 ---
 
-## 4. 工具接口规格（17 个）
+## 4. 工具接口规格（18 个）
 
 签名取自 `core/tools.py`；`*` 为必填。所有工具经 FR-36 闸门，调用写 FR-37 审计。
 
@@ -768,7 +768,7 @@ python -c "import sys;sys.stdout.reconfigure(encoding='utf-8');from core import 
 | 记忆、检索 | `core/memory.py`、`core/embedding.py` |
 | 知识空间 | `core/rag.py` |
 | 对话与工具循环 | `core/brain.py`、`core/agent_runtime.py` |
-| 17 个工具契约 | `core/tools.py` |
+| 18 个工具契约 | `core/tools.py` |
 | 权限、审计 | `core/permissions.py`、`core/audit.py` |
 | 联网、桌面 | `core/browser.py`、`core/desktop_ops.py` |
 | 例程、能力 | `core/routine.py`、`core/capabilities.py` |
