@@ -918,15 +918,18 @@ def build_context(user_input: str, budget: int = CONTEXT_TOKEN_BUDGET) -> dict:
     if facts:
         sections["facts"] = "【关于用户】\n" + "\n".join(_fact_line(f) for f in facts[:12])
 
-    # ② 今日状态 + 未完成任务编号（避免模型编造 id）
+    # ② 今日状态 + 明细 + 未完成任务编号（避免模型编造 id，也避免它只知道数字不会复述）
     try:
-        from core import tasks
+        from core import agenda, tasks
         ov = tasks.today_overview()
         lines = [
             "【今日状态】",
             f"今日到期 {ov['due_today']} 项 / 逾期 {ov['overdue']} 项 / "
             f"进行中 {ov['doing']} 项 / 今日提醒 {ov['reminders_today']} 条",
         ]
+        detail = agenda.render(agenda.collect("today"), "zh")
+        if detail:
+            lines.append(detail)
         brief = tasks.list_brief(limit=8)
         if brief:
             lines.append("未完成任务（用编号操作）：" + "；".join(

@@ -15,7 +15,7 @@ from config import USER_DATA_DIR
 
 SOUND_DIR = os.path.join(USER_DATA_DIR, "media", "ringtones")
 DEFAULT_NAME = "andy_default.wav"
-SUPPORTED = (".wav", ".mp3", ".ogg", ".m4a")
+SUPPORTED = (".wav", ".mp3", ".ogg")
 
 
 def _ensure_dir() -> str:
@@ -56,7 +56,7 @@ def import_file(src: str) -> str:
         raise FileNotFoundError(src)
     ext = os.path.splitext(src)[1].lower()
     if ext not in SUPPORTED:
-        raise ValueError("只支持 wav / mp3 / ogg / m4a")
+        raise ValueError("只支持 wav / mp3 / ogg")
     _ensure_dir()
     safe = "".join(c if c.isalnum() or c in "._- " else "_"
                    for c in os.path.basename(src)).strip() or "ringtone"

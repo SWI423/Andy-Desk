@@ -123,7 +123,7 @@
 |---|---|---|
 | 新建/编辑任务 | 任务页“新建”/“编辑” | 任务、领域、优先级（高/中/低）、截止（日期与时间分开，可键盘改，带浅色日历与快捷按钮）、备注；保存/取消 |
 | 新建/编辑提醒 | 提醒页“新建”/“编辑”/双击行 | 内容、重复（一次性/每天/每周）、日期与时间；保存后重算下次触发 |
-| 提醒铃声 | 提醒页“铃声” | 导入本地 wav/mp3/ogg/m4a、试听、恢复默认、关闭 |
+| 提醒铃声 | 提醒页“铃声” | 导入本地 wav/mp3/ogg、试听、恢复默认、关闭 |
 | 设置 | 顶部“设置” / 首次启动 / `--setup` | 三步：模型（provider/base_url/model/key + 测试连接）→ 数据目录 → 麦克风/扬声器 |
 | 语种与音色 | 输入区“语种/音色” | 回复语种下拉、朗读音色下拉（默认 `follow`）；跨语言组合给提示不拦截 |
 | 编辑记忆 | 记忆页“编辑” | 内容、类别（五类）、置信度；保存/取消 |
@@ -171,6 +171,12 @@
 
 **FR-06 停止生成** `[UI]`
 见 2.4；已生成内容保留，不写半截事实：被取消的轮次不落库。
+
+**FR-07 日程问答（今天/明天/本周安排）** `[对话][数据]`
+问“今天有什么安排 / 明天呢 / 这周有什么要做的”时，走本地 `core/agenda.py` 聚合：按范围取任务（逾期、到期、进行中）与启用中的提醒（内容 + 触发时间），三处共用同一份口径——`overview_today` 工具、上下文【今日状态】、兜底回复。
+规则：意图明确时首轮锁定 `overview_today`，不靠模型自行决定要不要查；明细同时注入上下文，模型不必先调工具也能答。
+兜底：回复出现“我无法提供/看不到/建议你自己去看任务列表”这类“假不会”，或回复为空时，直接用本地汇总替换，保证答出真实条目。
+边界：时间范围认不出、或句子里是“提醒我/帮我安排”这类要办事的说法时，不按日程问答处理；查询类不触发假报喜重试。
 
 ### 3.2 三线任务
 
@@ -392,7 +398,7 @@ Vosk 中文小模型离线识别，16 kHz 单声道，单次上限 `ASR_MAX_SECO
 | `reminder_create` | write_local | `content*` `rule_type*` `rule_expr*` task_id | 建提醒 | 表达式非法（不落库） |
 | `reminder_list` | read | include_disabled | 列提醒（默认含停用）、下次时间与启用状态 | 无 |
 | `reminder_delete` | write_local | reminder_id content all | 按 id/内容/全部删除；多条匹配返回候选 | 没给目标；同名多条；目标不存在 |
-| `overview_today` | read | — | 今日概览四项 + 建议 | 无 |
+| `overview_today` | read | scope（today/tomorrow/week） | 按时间段返回任务（逾期/到期/进行中）+ 提醒（内容与触发时间）明细，附 `text` 人话版 | 无；无条目时返回空数组与“没有”文本 |
 | `memory_save` | write_local | `predicate*` `object*` domain block replace | 写/改记忆 | object 空；predicate 未知（归 human） |
 | `weekly_review` | read | — | 生成本周复盘 | 无 |
 | `web_fetch` | network | `url*` query screenshot | 只读抓正文 | 非白名单；内网地址；超时；超 3 MB 截断 |
@@ -753,6 +759,7 @@ python -c "import sys;sys.stdout.reconfigure(encoding='utf-8');from core import 
 | 路径、上限、provider、权限默认值 | `config.py` |
 | 建表与迁移 | `core/db.py` |
 | 任务、提醒 | `core/tasks.py`、`core/scheduler.py` |
+| 日程聚合（今天/明天/本周） | `core/agenda.py` |
 | 记忆、检索 | `core/memory.py`、`core/embedding.py` |
 | 知识空间 | `core/rag.py` |
 | 对话与工具循环 | `core/brain.py`、`core/agent_runtime.py` |

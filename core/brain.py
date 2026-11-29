@@ -10,7 +10,7 @@ from datetime import datetime
 
 from config import (MAX_TOOL_ROUNDS, HISTORY_LIMIT, SESSION_ID)
 from console import logger
-from core import memory, tools, voice, audit, llm, permissions
+from core import memory, tools, voice, audit, llm, permissions, agenda
 
 WEEK_TEXT = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 WEEK_EN = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -269,6 +269,10 @@ def force_tool_for(text: str):
         return "reminder_delete"
     if "提醒" in t and any(k in t for k in ("哪些", "看看", "列出", "还有", "查一下", "查看")):
         return "reminder_list"
+    # 问“今天/明天/本周有什么安排”时锁定概览工具：
+    # 这类问题数据全在本地，模型是否想起调工具不可控，不锁就会退化成“你自己去看任务列表”
+    if agenda.is_agenda_question(t):
+        return "overview_today"
     if any(k in t for k in ("做完了", "完成了", "开始了", "做到一半", "进度", "取消")):
         return "task_update"
     if any(k in t for k in ("怎么样了", "进展", "到哪了", "完成了没", "做完了没")):
@@ -457,9 +461,17 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
             system_base += "\n\n" + skill_note
     except Exception as e:
         logger.warning("[brain] 技能包目录加载失败: %s", e)
+    # 日程类问题：先在本地把对应时间段的数据取出来。
+    # today 的明细已由 build_context 注入；tomorrow/week 需要单独补一块，模型才有话可说。
+    agenda_scope = agenda.scope_of(text) if agenda.is_agenda_question(text) else None
+    reply_lang = _reply_lang(voice.current_language_mode(), text)
+    agenda_block = ""
+    if agenda_scope and agenda_scope != "today":
+        agenda_block = "【本轮日程数据】\n" + agenda.render(
+            agenda.collect(agenda_scope), reply_lang)
     if lang_note:
         system_base += "\n\n" + lang_note
-    dynamic = "\n\n".join(p for p in [current_time_text(), ctx["text"]] if p)
+    dynamic = "\n\n".join(p for p in [current_time_text(), agenda_block, ctx["text"]] if p)
 
     messages = [
         {"role": "system", "content": system_base},
@@ -485,7 +497,8 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
     cancelled = False
     executed = {}                 # 同一轮里重复调用同工具同参数，直接复用结果
     force_name = force_tool_for(text)
-    write_intent = force_name is not None
+    # 只有写类工具才按“动作意图”处理；查日程/查清单是只读，仍要正常流式输出
+    write_intent = bool(force_name) and force_name in _WRITE_TOOLS
     # 只有本轮要求写入时，才检查"声称已办好"；查询类回复里出现"已经设置"不算
     expect_write = write_intent or any(k in text for k in ("记住", "记一下", "记下", "帮我记"))
     # 动作意图明确时首轮锁定工具；同时不流式输出，避免"先报喜后纠正"
@@ -628,6 +641,14 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
         err = str(e)
         _emit(on_event, "error", kind=type(e).__name__, message=str(e))
         reply = f"我这边连模型出了点问题（{type(e).__name__}）。本地任务和提醒功能还能用，稍后再试一次对话。"
+
+    # 4.2 “假不会”兜底：本地数据明明有，模型却说看不到、让用户自己去看任务列表。
+    # 日程数据是本地查表，不该因为模型一句话就让用户自己去翻界面对账。
+    if agenda_scope and not cancelled and (agenda.unable_claim(reply)
+                                           or not (reply or "").strip()):
+        data = agenda.collect(agenda_scope)
+        reply = agenda.render(data, reply_lang)
+        logger.warning("[brain] 日程问题答成“看不到”，改用本地汇总：%s", data["counts"])
 
     if cancelled:
         result = {

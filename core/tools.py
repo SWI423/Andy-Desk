@@ -148,8 +148,17 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "overview_today",
-            "description": "今日三线概览：到期、逾期、进行中、提醒数。用户问「今天怎么样/有什么要紧的」时调用。",
-            "parameters": {"type": "object", "properties": {}, "required": []},
+            "description": "查某个时间段的完整安排：任务（逾期/到期/进行中）+ 提醒（内容与触发时间）。"
+                           "用户问「今天有什么安排 / 今天还有什么要紧的 / 明天呢 / 本周怎么样」时调用，"
+                           "直接把返回的条目复述给用户，不要让用户自己去看任务列表。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["today", "tomorrow", "week"],
+                              "description": "today=今天（默认）；tomorrow=明天；week=今天到本周日"},
+                },
+                "required": [],
+            },
         },
     },
     {
@@ -426,13 +435,18 @@ def _tool_reminder_delete(reminder_id=None, content=None, all=False):
             "deleted": [{"id": target["id"], "content": target["content"]}]}
 
 
-def _tool_overview_today():
+def _tool_overview_today(scope="today"):
+    """今日/明日/本周安排：任务与提醒一起给，字段同时保留旧版计数键，避免老调用崩"""
+    from core import agenda
+    data = agenda.collect(scope or "today")
     ov = tasks.today_overview()
-    return {"ok": True, "date": ov["date"], "due_today": ov["due_today"],
-            "overdue": ov["overdue"], "doing": ov["doing"],
+    return {"ok": True, "scope": data["scope"], "date": data["date"],
+            "range": data["range"],
+            "due_today": ov["due_today"], "overdue": ov["overdue"], "doing": ov["doing"],
             "reminders_today": ov["reminders_today"],
-            "due_list": [{"id": t["id"], "title": t["title"]} for t in ov["due_today_list"]],
-            "overdue_list": [{"id": t["id"], "title": t["title"]} for t in ov["overdue_list"]]}
+            "due_list": data["due"], "overdue_list": data["overdue"],
+            "doing_list": data["doing"], "reminders_list": data["reminders"],
+            "counts": data["counts"], "text": agenda.render(data, "zh")}
 
 
 def _tool_memory_save(predicate, object=None, domain="general", obj=None,

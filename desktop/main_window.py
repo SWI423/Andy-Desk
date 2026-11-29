@@ -406,7 +406,7 @@ class ReminderDialog(QDialog):
                     if t.isValid():
                         self.week_time.setTime(t)
 
-        note = QLabel("提示音在「提醒」页的「铃声」里选择，支持导入本地 wav / mp3。")
+        note = QLabel("提示音在「提醒」页的「铃声」里选择，支持导入本地 wav / mp3 / ogg。")
         note.setObjectName("muted")
         note.setWordWrap(True)
         form.addRow(note)
@@ -798,7 +798,7 @@ class ReminderPage(QWidget):
     def _choose_ring(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "选择提醒铃声", "",
-            "音频文件 (*.wav *.mp3 *.ogg *.m4a)")
+            "音频文件 (*.wav *.mp3 *.ogg)")
         if not path:
             return
         try:
