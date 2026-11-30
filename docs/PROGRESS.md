@@ -1,6 +1,6 @@
 # Andy（Baymax_pro）开发进度表
 
-> 任务编号与 `docs/WBS.md` 对齐；需求见 `docs/PRD.md`；记忆层决策见 `docs/MEMORY_DESIGN.md`；本轮测试与缺陷明细见 **`docs/TEST_REPORT.md`**。
+> 任务编号与 `docs/WBS.md` 对齐；需求见 `docs/PRD.md`；记忆层决策见 `docs/MEMORY_DESIGN.md`；本轮测试与缺陷明细见 **`docs/TEST_REPORT.md`**；**换窗口/换人接手先读 `docs/HANDOVER.md`**。
 > 项目路径：`D:\my_project\PythonProject\Baymax_pro`；运行环境：conda `baymax`（Python 3.10.21）。
 
 ---
@@ -385,6 +385,7 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | `docs/DECISIONS.md` | 架构决策详细说明（场景、两种做法、函数卡片、边界） |
 | `docs/TEST_REPORT.md` | **本轮测试与修复报告（新增）** |
 | `docs/PROGRESS.md` | 本文件 |
+| `docs/HANDOVER.md` | **交接文档（新窗口先读：环境、进度表、待办、坑）** |
 | `README.md` | 试用说明、验证命令、已知限制 |
 
 ---
@@ -409,3 +410,5 @@ python scripts\chat_flow.py          # 11 轮连续对话
 | 2026-11-29 | **Phase 2 受控执行**：`core/permissions.py` 五级闸门 + `core/audit.py` 脱敏审计（`audit_log`）、`core/browser.py` 只读白名单、`core/desktop_ops.py` 9 应用白名单、`core/llm.py` 四 provider + 一次性兜底、`core/routine.py` 三类例程 + 安静时段；17 工具全部登记权限；**新增单测 58 项**；审计 67/67 |
 | 2026-11-29 | **Phase 3 打包与扩展**：`config.py` 路径解耦与旧数据迁移、`core/capabilities.py` 四插槽与能力页、`desktop/wizard.py` 三步向导与 `--setup`、`packaging/` onedir 打包、`scripts/smoke_package.py` 冒烟；**新增单测 28 项**、单测总量 192；打包 10/10、189.6 MB |
 | 2026-11-29 | **缺陷修复**：`db.execute` 按语句类型返回 `lastrowid`/`rowcount`（`audit.clear()` 少删一行的假象由此修正）；健康检查语义从“配没配 Key”改为“模块结构是否完好”；conda 打包补收 `Library\bin\*.dll`（`sqlite3.dll`、`libssl/libcrypto` 缺失表现为导入失败或启动无响应） |
+| 2026-11-30 | **体验缺陷修复**：新增 `reminder_delete`（按 id/内容/全删），`reminder_list` 默认含停用；新增 `core/agenda.py` 日程聚合层，`overview_today` 支持 today/tomorrow/week 并返回提醒内容；删提醒缺目标先列候选；气泡脚注只在真调工具时写；柯基应用图标（PNG+ICO，窗口与 exe 都换）；新增 `test_agenda.py` 8 项、`test_reminder_delete_intent.py` 4 项，**217 passed**；提交 `808a858`→`a8b7745` |
+| 2026-11-30 | **回复覆盖校验**：`agenda.mentions/missing_items/cover` 逐条核对日程回复，漏项追加“另外还有”；气泡支持整段替换，补齐内容能显示到界面；修复启动补发提醒的 `AttributeError`（调度器改到 UI 就绪后启动）；提示词要求逐条列全；新增 `test_agenda_coverage.py` 6 项，**223 passed**；打包 192.9 MB、冒烟 10/10；提交 `da8c181`；新增 `docs/HANDOVER.md` |
