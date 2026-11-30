@@ -997,6 +997,21 @@ class MessageBubble(QFrame):
         self.meta.setText(text)
         self.meta.show()
 
+    def set_text(self, text: str):
+        """整段替换内容。
+
+        本地兜底（假不会替换）和覆盖校验（补漏项）都发生在流式输出之后，
+        只追加不清空的话，用户看到的还是模型那句漏了东西的原文。
+        """
+        self.raw_text = text or ""
+        if not self.raw_text:
+            return
+        self._thinking = False
+        self.body.setTextFormat(Qt.TextFormat.PlainText)
+        self.body.setText(self.raw_text)
+        self.body.setStyleSheet(
+            "color:#233b31; background:transparent; font-size:13.5px; line-height:155%;")
+
     def finish(self):
         """流结束后把 Markdown 排成富文本；流式阶段保持纯文本，避免反复重排。"""
         if self.role == "assistant" and self.raw_text.strip():
@@ -1139,6 +1154,15 @@ class ChatView(QScrollArea):
         """给最近一条 Andy 气泡补脚注（例如“调用了 overview_today”）。"""
         if self._last_assistant is not None:
             self._last_assistant.set_meta(text)
+
+    def set_current_text(self, text: str):
+        """用最终回复整段替换当前 Andy 气泡（流式内容被本地兜底改写时用）。"""
+        if not text:
+            return
+        if self._current is None:
+            self.begin_assistant()
+        self._current.set_text(text)
+        self._scroll_bottom()
 
     def plain_text(self) -> str:
         """给冒烟测试/日志用的纯文本快照，不是界面渲染路径。"""
@@ -1794,7 +1818,8 @@ class BaymaxWindow(QMainWindow):
         self.bridge = SchedulerBridge()
         self.bridge.fired.connect(self._on_reminder)
         self.sched = scheduler.Scheduler(on_fire=lambda p: self.bridge.fired.emit(p))
-        self.sched.start()
+        # 不在这里 start：启动瞬间补发的到期提醒会走 _on_reminder，
+        # 而 settings/chat/提示条都还没建好，会 AttributeError。等界面就绪再启动。
 
         self.mcp_bridge = MCPConfirmBridge()
         self.mcp_bridge.ask.connect(self._on_mcp_confirm_request)
@@ -1853,6 +1878,7 @@ class BaymaxWindow(QMainWindow):
         self._asr_ignore_result = False
         self._asr_partial_text = ""
         self._streamed_chars = 0
+        self._streamed_text = ""
         self._turn_error = ""
         self._turn_cancelled = False
 
@@ -1860,6 +1886,8 @@ class BaymaxWindow(QMainWindow):
         self._build_ui()
         self._refresh_all()
         self._greet()
+        # 界面、设置、气泡都就绪后再起调度器，启动补发的提醒才不会打到半成品窗口
+        self.sched.start()
 
         self._status_timer = QTimer(self)
         self._status_timer.timeout.connect(self._refresh_status)
@@ -2312,6 +2340,7 @@ class BaymaxWindow(QMainWindow):
         if voice.speaker.enabled:
             voice.speaker.stop()
         self._streamed_chars = 0
+        self._streamed_text = ""
         self._turn_error = ""
         self._turn_cancelled = False
         self.input.clear()
@@ -2389,9 +2418,14 @@ class BaymaxWindow(QMainWindow):
         error = event.get("error") or self._turn_error
         cancelled = bool(event.get("cancelled"))
         self._turn_cancelled = cancelled
-        if reply and not error and not cancelled and not self._streamed_chars:
-            # 硬拦截/直接返回，不经过流式分片
-            self._on_chunk(reply)
+        if reply and not error and not cancelled:
+            if not self._streamed_chars:
+                # 硬拦截/直接返回，不经过流式分片
+                self._on_chunk(reply)
+            elif reply.strip() != self._streamed_text.strip():
+                # 本地兜底或覆盖校验改写了回复：整段替换。
+                # 只追加不清空的话，界面还停在模型那句漏了条目的原文上。
+                self.chat.set_current_text(reply)
         self.chat.finish_assistant()
         if event.get("tools_called"):
             names = list(dict.fromkeys(event["tools_called"]))
@@ -2419,6 +2453,7 @@ class BaymaxWindow(QMainWindow):
             return
         self.chat.append_assistant(text)
         self._streamed_chars += len(text)
+        self._streamed_text += text
 
     # ---- 语音输入（ASR） ----
     def _set_asr_state(self, tip: str, enabled: bool = True,

@@ -258,6 +258,9 @@ _WRITE_TOOLS = {"task_create", "task_update", "task_breakdown",
                 "memory_save", "reminder_create", "reminder_delete",
                 "desktop_open", "desktop_screenshot", "desktop_click"}
 
+# “今天最要紧的”只要求列逾期与到期，不必把进行中、提醒也念一遍
+_AGENDA_FOCUS_PAT = re.compile(r"要紧|紧急|最重要|最急|优先处理|先做哪")
+
 
 def _mentions_reminder_content(text: str) -> bool:
     """句子里有没有点到某条真实提醒（用户常省略“提醒”二字，直接说“删掉交电费”）"""
@@ -753,6 +756,19 @@ def ask_baymax(user_input: str, on_chunk=None, session_id: str = SESSION_ID,
         if rows:
             reply = reminder_pick_reply(rows, reply_lang)
             logger.warning("[brain] 删除提醒但没调工具，改用本地候选清单")
+
+    # 4.4 覆盖校验：日程问题本地有 N 条，回复里只说了其中几条 -> 缺哪条补哪条。
+    # 只做“漏项”核对，不判断时间说错、类型说错、编造条目；不调模型，原文不动。
+    if agenda_scope and not cancelled and (reply or "").strip():
+        try:
+            focus = bool(_AGENDA_FOCUS_PAT.search(text))
+            data = agenda.collect(agenda_scope)
+            reply, missing = agenda.cover(data, reply, reply_lang, focus=focus)
+            if missing:
+                logger.warning("[brain] 日程回复漏 %d 条，已补齐：%s",
+                               len(missing), [m["text"] for m in missing])
+        except Exception as e:
+            logger.warning("[brain] 回复覆盖校验失败: %s", e)
 
     if cancelled:
         result = {

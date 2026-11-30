@@ -18,6 +18,9 @@
 | 气泡脚注总写 function calling | 脚注默认只显示时间；真调了工具才补“调用了 overview_today”。截图里那一轮 `tools_called` 为空，脚注却写 function calling，等于替模型圆谎 |
 | “删除提醒的内容”答成英文、还念参数名 | 删除意图缺目标时本地先列候选问一句（`brain.reminder_delete_needs_target`），不调模型；模型把 `reminder_id/content` 念给用户的问题用提示词和兜底清单双重拦；`force_tool_for` 支持省略“提醒”二字的说法（“删掉交电费”） |
 | 应用没有自定义图标 | 新增 `resources/andy_icon.png`（1024）与 `resources/andy_icon.ico`（16–256 七档）；`main._apply_app_icon` 设窗口/任务栏图标，`andy.spec` 用 ico 作 exe 资源 |
+| 日程回答只说了几条、漏掉其余 | 新增回复覆盖校验 `agenda.missing_items/cover`：本地条目逐条核对回复，缺哪条在末尾补“另外还有：…”；原文不动、不调模型；问“最要紧的”只核对逾期与到期 |
+| 补齐后界面仍显示模型原文 | 流式结束后若最终回复与流式内容不一致（本地兜底或补漏项），气泡整段替换（`MessageBubble.set_text` / `ChatView.set_current_text`），不再保留漏项版本 |
+| 启动补发提醒时窗口报 `AttributeError: settings` | 调度器 `start()` 从 `__init__` 前段移到界面、设置、气泡就绪之后；到期提醒补发不再打到半成品窗口 |
 
 ## 1. 自动化回归
 
@@ -25,7 +28,7 @@
 python -m pytest tests -q
 ```
 
-结果：**217 passed**（19.44 秒）。新增 `tests/test_reminder_edit.py` 7 项：提醒编辑保留停用状态、空内容拒绝、默认铃声生成、清单含停用、全删、同名拒绝猜、删除/查看意图锁定、英文完成声明拦截。新增 `tests/test_agenda.py` 8 项：范围与意图识别、任务与提醒合并、空范围明说“没有”、工具返回提醒内容、上下文注入明细、日程意图锁定工具、假不会识别、假不会回复被本地汇总替换。新增 `tests/test_reminder_delete_intent.py` 4 项：缺目标识别、缺目标不调模型且列候选、指定目标但模型拒调时回退候选、省略“提醒”二字的删除意图仍锁定工具。
+结果：**223 passed**（19.77 秒）。新增 `tests/test_reminder_edit.py` 7 项：提醒编辑保留停用状态、空内容拒绝、默认铃声生成、清单含停用、全删、同名拒绝猜、删除/查看意图锁定、英文完成声明拦截。新增 `tests/test_agenda.py` 8 项：范围与意图识别、任务与提醒合并、空范围明说“没有”、工具返回提醒内容、上下文注入明细、日程意图锁定工具、假不会识别、假不会回复被本地汇总替换。新增 `tests/test_reminder_delete_intent.py` 4 项：缺目标识别、缺目标不调模型且列候选、指定目标但模型拒调时回退候选、省略“提醒”二字的删除意图仍锁定工具。新增 `tests/test_agenda_coverage.py` 6 项：缩写容忍与两字标题只认原文、只补缺失条目且原文不改、完整回复不动、focus 模式跳过进行中与提醒、英文补齐文案、模型只报一条时由本地补出另一条。
 
 专项：
 
@@ -115,3 +118,5 @@ pwsh packaging/build.ps1 -Clean -Installer -CertThumbprint <指纹>
 行为核对：`python logs/_verify_round2.py`，输出 `ALL OK`（统计卡点击、日期/时间拼接、提醒编辑、气泡点击、Markdown 转义、设置入口、清单跳转）。  
 真实模型验证：`python logs/_live_delete_test.py`，在临时库建 2 条提醒后说“把提醒都删了，一条不留”，工具调用为 `reminder_delete {"all": true}`，删后清单为空。  
 真实模型验证（日程）：`python logs/_live_agenda_test.py "今天有什么安排"`，临时库无任务、只有 1 条 23:00 提醒时，工具调用为 `overview_today {"scope":"today"}`，回复“今天有一个提醒，是在晚上23点提醒你备考六级一小时。没有其他安排。”；换 `"明天有什么安排"` 得“明天没有到期的任务，也没有提醒。”；换 `"这周有什么安排"` 正确带上逾期项与本周提醒。`ANDY_TEST_LANG=en-HK` 时同一问题改用英文复述同一批条目，说明语种设置与数据供给互不影响。
+
+离屏验证（覆盖校验 + 显示路径）：`python logs/_coverage_gui_check.py`，先在测试库插一条 5 分钟前到期的提醒再建窗口 —— 启动补发气泡正常出现（不再 `AttributeError`）；随后模拟“流式先说了 1 条、最终回复补了第 2 条”，气泡内容是补齐后的整段，旧原文不重复、不残留，输出 `COVERAGE GUI OK`。

@@ -13,6 +13,8 @@
 - collect(scope, now)      取数据
 - render(data, lang)       渲染成人话（zh / en）
 - unable_claim(reply)      模型是不是在“假不会”（说自己看不到、让用户自己去查）
+- missing_items(data, reply) 回复里漏了哪几条（覆盖校验）
+- cover(data, reply, lang) 把漏掉的条目补在回复后面，返回 (新回复, 漏项)
 """
 
 import re
@@ -235,3 +237,104 @@ def unable_claim(reply: str) -> bool:
     """模型是不是在“假不会”：本地有数据，它却说看不到、让用户自己去看"""
     raw = reply or ""
     return bool(_UNABLE_ZH.search(raw) or _UNABLE_EN.search(raw))
+
+
+# ---------------------------------------------------------------- 回复覆盖校验
+#
+# 为什么需要这一层：
+# 模型有时会把三条里的两条说得头头是道，语气完整，用户不会怀疑，于是漏掉的那件事就真被漏了。
+# 「假不会」和「空回复」都能被 4.2 接住，但“答得顺、只是少一条”接不住。
+# 这里用本地 collect() 的条目逐条核对回复，缺哪条补哪条——不调模型、不重写原文。
+
+_PUNCT = re.compile(r"[\s，。、；：！？,.;:!?\"'“”‘’（）()\[\]【】<>《》·—…\-/\\|]+")
+
+_CATEGORY_LABEL = {
+    "overdue": ("已逾期", "Overdue"),
+    "due": ("到期", "Due"),
+    "doing": ("进行中", "In progress"),
+    "reminders": ("提醒", "Reminder"),
+}
+
+
+def _norm(text: str) -> str:
+    """去掉空白和标点、统一小写；只用于比对，不改原条目"""
+    return _PUNCT.sub("", (text or "")).lower()
+
+
+def _bi_grams(text: str) -> set:
+    s = _norm(text)
+    if not s:
+        return set()
+    if len(s) <= 2:
+        return {s}
+    return {s[i:i + 2] for i in range(len(s) - 1)}
+
+
+def mentions(text: str, reply: str) -> bool:
+    """回复里有没有提到这一条。
+
+    两级判断：先看规范化后的原文是否包含；再按二字片段命中比例判断，
+    容忍“交软考报名表”→“软考报名”这类缩写，但两字以内的标题只认原文，
+    避免“组会”被“开会”蒙混过关。
+    """
+    t = _norm(text)
+    r = _norm(reply or "")
+    if not t:
+        return True
+    if t in r:
+        return True
+    if len(t) <= 2:
+        return False
+    grams = _bi_grams(t)
+    if not grams:
+        return True
+    hit = sum(1 for g in grams if g in r)
+    threshold = 0.5 if len(t) <= 4 else 0.6
+    return hit / len(grams) >= threshold
+
+
+def _entries(data: dict, focus: bool = False):
+    """按“已逾期 → 到期 → 进行中 → 提醒”的顺序产出条目。
+
+    focus=True 对应“今天最要紧的”这类问法：只核对逾期与到期，不要求把进行中和提醒也念一遍。
+    """
+    order = ["overdue", "due"] if focus else ["overdue", "due", "doing", "reminders"]
+    for cat in order:
+        for it in data.get(cat) or []:
+            text = it.get("title") or it.get("content") or ""
+            when = it.get("due") or it.get("next") or ""
+            yield cat, text, when
+
+
+def missing_items(data: dict, reply: str, focus: bool = False) -> list:
+    """回复里漏了哪几条；同一条（同名任务与提醒）只记一次"""
+    out, seen = [], set()
+    for cat, text, when in _entries(data, focus):
+        key = _norm(text)
+        if not key or key in seen:
+            continue
+        if mentions(text, reply):
+            continue
+        seen.add(key)
+        out.append({"kind": cat, "text": text, "when": _hhmm(when)})
+    return out
+
+
+def cover(data: dict, reply: str, lang: str = "zh", focus: bool = False):
+    """把漏掉的条目补在回复末尾，返回 (补齐后的回复, 漏项列表)。
+
+    补齐是“追加”而非“重写”：模型已经说对的部分保持原样，用户不会看到整段被替换。
+    """
+    missing = missing_items(data, reply, focus=focus)
+    if not missing:
+        return reply, []
+    en = lang == "en"
+    lines = []
+    for m in missing:
+        label = _CATEGORY_LABEL[m["kind"]][1 if en else 0]
+        prefix = f"{m['when']} " if m["when"] else ""
+        sep = ": " if en else "："
+        lines.append(f"- {label}{sep}{prefix}{m['text']}")
+    head = "Also worth noting:" if en else "另外还有："
+    text = (reply or "").rstrip()
+    return (text + "\n\n" + head + "\n" + "\n".join(lines)).strip(), missing
